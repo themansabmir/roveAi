@@ -131,6 +131,11 @@ export class JobDispatcher {
         case "CRAWL": {
           queueName = CRAWL_QUEUE;
           const url = job.lead?.business?.websiteUrl ?? "";
+          const discoverJob = await this.prisma.job.findFirst({
+            where: { campaignId: job.campaignId, kind: "DISCOVER" },
+            orderBy: { createdAt: "desc" },
+            select: { id: true },
+          });
           const p: AuditJobPayload = {
             organizationId: job.organizationId,
             campaignId: job.campaignId,
@@ -138,6 +143,8 @@ export class JobDispatcher {
             businessId: job.lead?.businessId ?? "",
             jobId: job.id,
             url,
+            runId: discoverJob?.id,
+            batchId: job.batchId ?? undefined,
           };
           payload = p;
           singletonKey = job.leadId ? `crawl:${job.leadId}` : undefined;
@@ -146,6 +153,11 @@ export class JobDispatcher {
         case "AUDIT": {
           queueName = PSI_QUEUE;
           const url = job.lead?.business?.websiteUrl ?? "";
+          const discoverJob = await this.prisma.job.findFirst({
+            where: { campaignId: job.campaignId, kind: "DISCOVER" },
+            orderBy: { createdAt: "desc" },
+            select: { id: true },
+          });
           const p: AuditJobPayload = {
             organizationId: job.organizationId,
             campaignId: job.campaignId,
@@ -153,6 +165,8 @@ export class JobDispatcher {
             businessId: job.lead?.businessId ?? "",
             jobId: job.id,
             url,
+            runId: discoverJob?.id,
+            batchId: job.batchId ?? undefined,
           };
           payload = p;
           singletonKey = job.leadId ? `psi:${job.leadId}` : undefined;
@@ -168,6 +182,7 @@ export class JobDispatcher {
             businessId: job.lead?.businessId ?? "",
             jobId: job.id,
             url,
+            batchId: job.batchId ?? undefined,
           };
           payload = p;
           break;

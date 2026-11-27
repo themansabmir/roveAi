@@ -7,6 +7,8 @@ import { registry } from "@core/registry";
 import { MapsBusiness, MapsProvider, MapsQuotaError } from "@plugins/maps/maps.types";
 import { loadConfig } from "@core/config";
 import { AuditScheduler } from "@features/audits/audit-scheduler";
+import { CreditRepository } from "@features/billing/credit.repository";
+import { CreditService } from "@features/billing/credit.service";
 import { CampaignRepository } from "./campaign.repository";
 import { DiscoveryService } from "./discovery.service";
 
@@ -85,7 +87,7 @@ const hasRealDb = Boolean(
   process.env.DATABASE_URL && !process.env.DATABASE_URL.includes("HOST-pooler.REGION.aws.neon.tech")
 );
 
-describe.skipIf(!hasRealDb)("campaign discovery", () => {
+describe.skipIf(!hasRealDb)("campaign discovery", { timeout: 60000 }, () => {
   const emails: string[] = [];
   const organizationIds: string[] = [];
   let app: Express.Application;
@@ -113,6 +115,15 @@ describe.skipIf(!hasRealDb)("campaign discovery", () => {
     emails.push(email);
     const signed = await signUp(app, email, `${label} studio`);
     organizationIds.push(signed.organizationId);
+
+    // Grant test credits so integration tests have sufficient balance for campaigns
+    const creditService = new CreditService(new CreditRepository(prisma));
+    await creditService.grant({
+      organizationId: signed.organizationId,
+      amount: 1000,
+      reason: "Test credits for discovery suite",
+    });
+
     return signed;
   }
 

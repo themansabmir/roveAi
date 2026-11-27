@@ -1,5 +1,6 @@
 import { Prisma, PrismaClient } from "@prisma/client";
 import type { OrgRole } from "@features/auth/auth.types";
+import { loadConfig } from "@core/config";
 
 export interface WorkspaceView {
   id: string;
@@ -28,6 +29,9 @@ export class WorkspaceRepository {
 
   async create(input: { userId: string; name: string; slug: string }): Promise<WorkspaceView> {
     const now = new Date();
+    const config = loadConfig();
+    const bonus = config.SIGNUP_BONUS_CREDITS;
+
     const organization = await this.prisma.organization.create({
       data: {
         name: input.name,
@@ -38,6 +42,22 @@ export class WorkspaceRepository {
             userId: input.userId,
             role: "owner",
             createdAt: now,
+          },
+        },
+        creditAccount: {
+          create: {
+            balance: bonus,
+            reserved: 0,
+            lifetimeGranted: bonus,
+            isFrozen: false,
+          },
+        },
+        creditLedger: {
+          create: {
+            kind: "GRANT",
+            amount: bonus,
+            balanceAfter: bonus,
+            reason: "Workspace signup bonus",
           },
         },
       },

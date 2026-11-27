@@ -1,0 +1,111 @@
+import { CreditTxKind, ReservationStatus } from "@prisma/client";
+import { BadRequestError } from "@core/errors";
+
+export const CREDIT_RATES = {
+  MAPS_RECORD: 1,
+  WEBSITE_PAGE: 1,
+  LIGHTHOUSE_RUN: 2,
+  BRIEF: 5,
+} as const;
+
+export interface CreditAccountView {
+  id: string;
+  organizationId: string;
+  balance: number;
+  reserved: number;
+  lifetimeGranted: number;
+  isFrozen: boolean;
+  frozenAt: Date | null;
+  updatedAt: Date;
+}
+
+export interface CreditReservationView {
+  id: string;
+  organizationId: string;
+  campaignId: string | null;
+  jobId: string | null;
+  runId: string | null;
+  batchId: string | null;
+  idempotencyKey: string;
+  estimated: number;
+  captured: number;
+  status: ReservationStatus;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface CreditLedgerView {
+  id: string;
+  organizationId: string;
+  kind: CreditTxKind;
+  amount: number;
+  balanceAfter: number;
+  reservationId: string | null;
+  usageEventId: string | null;
+  paymentId: string | null;
+  reason: string;
+  createdAt: Date;
+}
+
+export interface ReserveCreditInput {
+  organizationId: string;
+  idempotencyKey: string;
+  estimatedCredits: number;
+  campaignId?: string;
+  jobId?: string;
+  runId?: string;
+  batchId?: string;
+}
+
+export interface CommitCreditInput {
+  organizationId: string;
+  reservationId: string;
+  actualCredits: number;
+  reason: string;
+  usageEventId?: string;
+}
+
+export interface ReleaseCreditInput {
+  organizationId: string;
+  reservationId: string;
+  reason: string;
+}
+
+export interface GrantCreditInput {
+  organizationId: string;
+  amount: number;
+  reason: string;
+  paymentId?: string;
+  isPurchase?: boolean;
+}
+
+export interface Stage1SettlementResult {
+  reservation: CreditReservationView;
+  actualCredits: number;
+  breakdown: {
+    mapsCount: number;
+    crawlPageCount: number;
+    psiRunCount: number;
+  };
+  refundedCredits: number;
+}
+
+export interface Stage2SettlementResult {
+  reservation: CreditReservationView;
+  actualCredits: number;
+  successfulBriefs: number;
+  refundedCredits: number;
+}
+
+export function validatePositiveInteger(value: number, fieldName: string): void {
+  if (typeof value !== "number" || !Number.isInteger(value) || value <= 0) {
+    throw new BadRequestError(`${fieldName} must be a positive integer greater than zero.`);
+  }
+}
+
+export function validateNonNegativeInteger(value: number, fieldName: string): void {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    throw new BadRequestError(`${fieldName} must be a non-negative integer.`);
+  }
+}
+

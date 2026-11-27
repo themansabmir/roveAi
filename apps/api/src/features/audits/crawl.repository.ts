@@ -156,16 +156,34 @@ export class CrawlRepository {
   async recordPageUsage(
     organizationId: string,
     campaignId: string,
-    quantity: number
+    quantity: number,
+    runId?: string,
+    leadId?: string,
+    jobId?: string
   ): Promise<void> {
-    await this.prisma.usageEvent.create({
-      data: {
-        organizationId,
-        campaignId,
-        kind: "WEBSITE_PAGE",
-        quantity,
-      },
-    });
+    const idempotencyKey = runId && leadId
+      ? `usage:crawl:${campaignId}:${runId}:${leadId}`
+      : undefined;
+
+    try {
+      await this.prisma.usageEvent.create({
+        data: {
+          organizationId,
+          campaignId,
+          runId: runId ?? null,
+          leadId: leadId ?? null,
+          jobId: jobId ?? null,
+          idempotencyKey,
+          kind: "WEBSITE_PAGE",
+          quantity,
+        },
+      });
+    } catch (err) {
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
+        return; // Idempotent ignore
+      }
+      throw err;
+    }
   }
 }
 

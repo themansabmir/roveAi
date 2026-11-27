@@ -1,6 +1,7 @@
 import { JobKind, Prisma, PrismaClient } from "@prisma/client";
 import { startOfUtcMonth } from "@features/campaigns/campaign.repository";
 import { JobDispatcher } from "@features/jobs/job-dispatcher";
+import { CreditRepository } from "@features/billing/credit.repository";
 import { exceedsCeiling } from "./budget";
 import { canonicalAuditUrl } from "./url";
 
@@ -127,17 +128,42 @@ export class AuditScheduler {
   }
 
   private async completeIfIdle(campaignId: string): Promise<void> {
-    const leads = await this.prisma.campaignLead.findMany({
-      where: { campaignId },
-      select: { auditStatus: true },
-    });
-    if (leads.some((lead) => lead.auditStatus === "PENDING")) return;
-    const failed = leads.some((lead) =>
-      lead.auditStatus === "FAILED" || lead.auditStatus === "UNREACHABLE" || lead.auditStatus === "BLOCKED"
-    );
-    await this.prisma.campaign.updateMany({
-      where: { id: campaignId, status: { in: ["DISCOVERING", "PROCESSING"] } },
-      data: { status: failed ? "PARTIALLY_COMPLETED" : "COMPLETED" },
+    await this.prisma.$transaction(async (tx) => {
+      const discoverJob = await tx.job.findFirst({
+        where: { campaignId, kind: "DISCOVER" },
+        orderBy: { createdAt: "desc" },
+      });
+      if (!discoverJob || discoverJob.status !== "COMPLETED") return;
+
+      const leads = await tx.campaignLead.findMany({
+        where: { campaignId },
+        select: { auditStatus: true },
+      });
+      if (leads.some((lead) => lead.auditStatus === "PENDING")) return;
+      const failed = leads.some((lead) =>
+        lead.auditStatus === "FAILED" || lead.auditStatus === "UNREACHABLE" || lead.auditStatus === "BLOCKED"
+      );
+      const nextStatus = failed ? "PARTIALLY_COMPLETED" : "COMPLETED";
+
+      const won = await tx.campaign.updateMany({
+        where: { id: campaignId, status: { in: ["DISCOVERING", "PROCESSING"] } },
+        data: { status: nextStatus },
+      });
+
+      if (won.count === 1) {
+        const campaign = await tx.campaign.findUnique({
+          where: { id: campaignId },
+          select: { organizationId: true },
+        });
+        if (campaign) {
+          const creditRepo = new CreditRepository(this.prisma);
+          await creditRepo.settleStage1InTx(tx, {
+            organizationId: campaign.organizationId,
+            campaignId,
+            runId: discoverJob.id,
+          });
+        }
+      }
     });
   }
 }

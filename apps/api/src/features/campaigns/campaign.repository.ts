@@ -408,6 +408,7 @@ export class CampaignRepository {
   async saveLead(input: {
     organizationId: string;
     campaignId: string;
+    runId?: string;
     providerId: string;
     name: string;
     normalizedName: string;
@@ -488,8 +489,9 @@ export class CampaignRepository {
       }
     }
 
+    let lead: { id: string };
     try {
-      await this.prisma.campaignLead.create({
+      lead = await this.prisma.campaignLead.create({
         data: {
           campaignId: input.campaignId,
           businessId: business.id,
@@ -497,20 +499,32 @@ export class CampaignRepository {
           auditStatus: input.auditStatus,
           aiStatus: "SKIPPED_GATE",
         },
+        select: { id: true },
       });
     } catch (err) {
       if (isUniqueViolation(err)) return false;
       throw err;
     }
 
-    await this.prisma.usageEvent.create({
-      data: {
-        organizationId: input.organizationId,
-        campaignId: input.campaignId,
-        kind: "MAPS_RECORD",
-        quantity: 1,
-      },
-    });
+    const eventIdempotencyKey = input.runId
+      ? `usage:maps:${input.campaignId}:${input.runId}:${input.providerId}`
+      : undefined;
+
+    try {
+      await this.prisma.usageEvent.create({
+        data: {
+          organizationId: input.organizationId,
+          campaignId: input.campaignId,
+          runId: input.runId ?? null,
+          leadId: lead.id,
+          idempotencyKey: eventIdempotencyKey,
+          kind: "MAPS_RECORD",
+          quantity: 1,
+        },
+      });
+    } catch (err) {
+      if (!isUniqueViolation(err)) throw err;
+    }
     return true;
   }
 
@@ -898,6 +912,7 @@ export class CampaignRepository {
     organizationId: string,
     campaignId: string,
     leadIds: string[],
+    force = false
   ): Promise<{ id: string; aiStatus: AiStatus; auditStatus: AuditStatus }[]> {
     return this.prisma.campaignLead.findMany({
       where: {
@@ -905,7 +920,7 @@ export class CampaignRepository {
         campaignId,
         campaign: { organizationId },
         auditStatus: "COMPLETED",
-        aiStatus: { not: "COMPLETED" },
+        ...(force ? {} : { aiStatus: { not: "COMPLETED" } }),
       },
       select: { id: true, aiStatus: true, auditStatus: true },
     });

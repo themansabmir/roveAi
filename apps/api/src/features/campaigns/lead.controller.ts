@@ -85,8 +85,17 @@ export class LeadController {
       const organizationId = requiredOrg(req);
       const campaignId = requiredParam(req, "campaignId");
       const input = generateBriefSchema.parse(req.body);
+      const headerKey = req.header("Idempotency-Key") || req.header("X-Idempotency-Key");
+      const batchId = input.batchId ?? headerKey;
       if (!this.dispatcher) throw new BadRequestError("Dispatcher not configured");
-      const result = await this.service.generateBriefs(organizationId, campaignId, input.leadIds, this.dispatcher);
+      const result = await this.service.generateBriefs(
+        organizationId,
+        campaignId,
+        input.leadIds,
+        this.dispatcher,
+        batchId,
+        input.force
+      );
       res.json({ ...result, total: input.leadIds.length });
     } catch (err) {
       next(err);
@@ -99,8 +108,18 @@ export class LeadController {
       const organizationId = requiredOrg(req);
       const campaignId = requiredParam(req, "campaignId");
       const leadId = requiredParam(req, "leadId");
+      const headerKey = req.header("Idempotency-Key") || req.header("X-Idempotency-Key");
+      const batchId = (req.body as { batchId?: string })?.batchId ?? headerKey;
+      const force = (req.body as { force?: boolean })?.force;
       if (!this.dispatcher) throw new BadRequestError("Dispatcher not configured");
-      const result = await this.service.generateBriefs(organizationId, campaignId, [leadId], this.dispatcher);
+      const result = await this.service.generateBriefs(
+        organizationId,
+        campaignId,
+        [leadId],
+        this.dispatcher,
+        batchId,
+        force
+      );
       res.json({ ...result, total: 1 });
     } catch (err) {
       next(err);

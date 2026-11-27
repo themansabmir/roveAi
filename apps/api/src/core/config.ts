@@ -43,6 +43,7 @@ const ConfigSchema = z.object({
   GCS_BUCKET: optionalText(),
   LOCAL_OBJECT_DIR: z.string().default(".data/objects"),
   PAGESPEED_API_KEY: optionalText(),
+  SIGNUP_BONUS_CREDITS: z.coerce.number().int().nonnegative().default(50),
   CRAWL_MAX_PAGES: z.coerce.number().int().min(1).max(10).default(8),
   FETCH_TIMEOUT_MS: z.coerce.number().int().positive().default(10_000),
   FETCH_MAX_BYTES: z.coerce.number().int().positive().default(1_500_000),

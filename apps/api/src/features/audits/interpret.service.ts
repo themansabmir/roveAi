@@ -4,6 +4,8 @@ import { AiEvidenceContext, BriefData, BriefDataSchema } from "@plugins/ai/ai.ty
 import { InterpretRepository } from "./interpret.repository";
 import { computeLeadScoreBreakdown } from "./scoring/lead-scoring";
 import { LeadScoreBreakdown } from "./scoring/score-types";
+import { CreditRepository } from "@features/billing/credit.repository";
+import { CreditService } from "@features/billing/credit.service";
 
 export { BriefDataSchema };
 export type { BriefData };
@@ -29,6 +31,9 @@ export class InterpretService {
       if (meta.retrycount >= meta.retrylimit) {
         console.error(`[InterpretService.run] ❌ Interpret terminal failure:`, err);
         await this.repository.finishJob(payload.jobId, "FAILED", msg);
+        if (payload.batchId) {
+          await this.checkBatchCompletion(payload.organizationId, payload.campaignId, payload.batchId);
+        }
       } else {
         console.warn(`[InterpretService.run] ⚠️ Retrying after error: ${msg}`);
         await this.repository.releaseJob(payload.jobId);
@@ -87,6 +92,32 @@ export class InterpretService {
 
     console.log(`[InterpretService.execute] ✅ Brief & LeadScore stored in DB for lead ${lead.id}`);
     await this.repository.finishJob(payload.jobId, "COMPLETED");
+
+    if (payload.batchId) {
+      await this.checkBatchCompletion(payload.organizationId, payload.campaignId, payload.batchId);
+    }
+  }
+
+  private async checkBatchCompletion(
+    organizationId: string,
+    campaignId: string,
+    batchId: string
+  ): Promise<void> {
+    const pendingCount = await this.repository.prisma.job.count({
+      where: {
+        organizationId,
+        batchId,
+        kind: "INTERPRET",
+        status: { in: ["PENDING", "PROCESSING"] },
+      },
+    });
+
+    if (pendingCount === 0) {
+      console.log(`[InterpretService] 🏆 All jobs in batch ${batchId} finished! Settling Stage 2...`);
+      const creditRepo = new CreditRepository(this.repository.prisma);
+      const creditService = new CreditService(creditRepo);
+      await creditService.settleStage2({ organizationId, campaignId, batchId });
+    }
   }
 
   /**

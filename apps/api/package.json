@@ -23,6 +23,7 @@
     "clean": "rimraf dist .turbo node_modules/.tmp",
     "db:generate": "prisma generate",
     "db:promote-admin": "ts-node -r tsconfig-paths/register prisma/seed.ts",
+    "db:seed-packages": "ts-node -r tsconfig-paths/register prisma/seed-packages.ts",
     "prisma:generate": "prisma generate",
     "prisma:migrate": "prisma migrate dev",
     "prisma:migrate:deploy": "prisma migrate deploy"

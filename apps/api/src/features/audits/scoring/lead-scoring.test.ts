@@ -31,7 +31,7 @@ describe("Three-Dimensional Lead Scoring Engine (Orchestrator)", () => {
         module: "PERFORMANCE",
         status: "COMPLETED",
         score: 32,
-        observedAt: new Date("2026-11-10T10:00:00Z"),
+        observedAt: new Date(Date.now() - 24 * 3600 * 1000),
         findings: [
           { code: "SLOW_LCP", severity: "HIGH", message: "LCP is 4.8s" },
           { code: "HIGH_CLS", severity: "MEDIUM", message: "CLS is 0.22" },
@@ -41,7 +41,7 @@ describe("Three-Dimensional Lead Scoring Engine (Orchestrator)", () => {
         module: "TECHNICAL_SEO",
         status: "COMPLETED",
         score: 45,
-        observedAt: new Date("2026-11-10T10:00:00Z"),
+        observedAt: new Date(Date.now() - 24 * 3600 * 1000),
         findings: [
           { code: "MISSING_TITLE", severity: "HIGH", message: "No title tag" },
         ],
@@ -50,7 +50,7 @@ describe("Three-Dimensional Lead Scoring Engine (Orchestrator)", () => {
         module: "WEBSITE_EXPERIENCE",
         status: "COMPLETED",
         score: 50,
-        observedAt: new Date("2026-11-10T10:00:00Z"),
+        observedAt: new Date(Date.now() - 24 * 3600 * 1000),
         findings: [
           { code: "NO_CONTACT_FORM", severity: "HIGH", message: "No lead form" },
         ],

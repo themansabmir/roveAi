@@ -82,7 +82,7 @@ export class DiscoveryService {
 
         for (const row of rows) {
           if (saved >= campaign.maxLeads) break;
-          const inserted = await this.ingest(campaign, row);
+          const inserted = await this.ingest(campaign, row, jobId);
           if (inserted) {
             saved += 1;
             console.log(`[DiscoveryService.ingest] ✅ Saved lead #${saved}: "${row.name}" (${row.websiteUrl ?? "No website"})`);
@@ -106,13 +106,14 @@ export class DiscoveryService {
     }
 
     console.log(`[DiscoveryService.discover] 🏁 Discovery finished with ${saved}/${campaign.maxLeads} leads saved.`);
+    await this.repository.setJobStatus(jobId, "COMPLETED");
+    console.log(`[DiscoveryService.discover] ✨ DISCOVER Job ${jobId} status -> COMPLETED`);
+
     const status = await this.repository.campaignStatus(campaignId);
     if (status === "DISCOVERING") {
       console.log(`[DiscoveryService.discover] ⏩ Handoff: Triggering AuditScheduler.schedule(${campaignId})`);
       await this.audits.schedule(campaignId);
     }
-    await this.repository.setJobStatus(jobId, "COMPLETED");
-    console.log(`[DiscoveryService.discover] ✨ DISCOVER Job ${jobId} status -> COMPLETED`);
   }
 
   private async search(
@@ -142,7 +143,7 @@ export class DiscoveryService {
     }
   }
 
-  private async ingest(campaign: DiscoveryCampaign, row: MapsBusiness): Promise<boolean> {
+  private async ingest(campaign: DiscoveryCampaign, row: MapsBusiness, runId?: string): Promise<boolean> {
     const name = row.name.trim();
     const providerId = row.providerId.trim();
     if (!name || !providerId) return false;
@@ -158,6 +159,7 @@ export class DiscoveryService {
     return this.repository.saveLead({
       organizationId: campaign.organizationId,
       campaignId: campaign.id,
+      runId,
       providerId,
       name,
       normalizedName: normalizeName(name),

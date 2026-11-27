@@ -36,4 +36,6 @@ export interface AuditJobPayload {
   businessId: string;
   jobId: string;
   url: string;
+  runId?: string;
+  batchId?: string;
 }

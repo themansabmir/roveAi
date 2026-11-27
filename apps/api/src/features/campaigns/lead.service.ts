@@ -1,8 +1,12 @@
+import { randomBytes } from "crypto";
 import { ForbiddenError, NotFoundError, ConflictError } from "@core/errors";
 import { ProspectStatus } from "@prisma/client";
 import { CampaignRepository, LeadSummaryRow, LeadView, LeadsSummaryResult, TagView } from "./campaign.repository";
 import { BulkLeadsInput, LeadsQuery, UpdateLeadInput } from "./lead.schemas";
 import { JobDispatcher } from "@features/jobs/job-dispatcher";
+import { CreditRepository } from "@features/billing/credit.repository";
+import { CreditService } from "@features/billing/credit.service";
+import { CREDIT_RATES } from "@features/billing/credit.types";
 
 // ---------------------------------------------------------------------------
 // CSV injection sanitization: prefix dangerous chars with a tab
@@ -14,11 +18,6 @@ function csvSafe(value: string | null | undefined): string {
 
 // ---------------------------------------------------------------------------
 // computeNextAction — deterministic, no LLM calls
-// AuditStatus values: PENDING | SKIPPED_NO_WEBSITE | SKIPPED_NOT_OWNED_SITE |
-//                     SKIPPED_BY_ROBOTS | SKIPPED_BUDGET | UNREACHABLE | BLOCKED |
-//                     LOW_TEXT | COMPLETED | FAILED
-// AiStatus values: PENDING | SKIPPED_GATE | COMPLETED | UNAVAILABLE
-// ProspectStatus values: NEW | RESEARCHED | QUALIFIED | CONTACTED | DISMISSED
 // ---------------------------------------------------------------------------
 export function computeNextAction(lead: {
   archivedAt: string | null;
@@ -83,7 +82,16 @@ export function computeNextAction(lead: {
 // LeadService
 // ---------------------------------------------------------------------------
 export class LeadService {
-  constructor(private readonly repository: CampaignRepository) { }
+  private readonly creditRepo: CreditRepository;
+  private readonly creditService: CreditService;
+
+  constructor(
+    private readonly repository: CampaignRepository,
+    creditService?: CreditService
+  ) {
+    this.creditRepo = new CreditRepository(repository.prisma);
+    this.creditService = creditService ?? new CreditService(this.creditRepo);
+  }
 
   async list(
     organizationId: string,
@@ -206,21 +214,75 @@ export class LeadService {
     campaignId: string,
     leadIds: string[],
     dispatcher: JobDispatcher,
-  ): Promise<{ dispatched: number; skipped: number }> {
-    const eligible = await this.repository.findLeadsForBriefGeneration(organizationId, campaignId, leadIds);
-
+    clientBatchId?: string,
+    force?: boolean
+  ): Promise<{ dispatched: number; skipped: number; batchId: string }> {
     const prisma = this.repository.prisma;
-    let dispatched = 0;
+
+    // 1. Resolve batch identity: retry of in-flight batch vs genuinely new batch
+    let batchId = clientBatchId;
+    if (!batchId) {
+      // Check if any of these leads currently have an ACTIVE in-flight brief batch
+      const activeJob = await prisma.job.findFirst({
+        where: {
+          campaignId,
+          leadId: { in: leadIds },
+          kind: "INTERPRET",
+          status: { in: ["PENDING", "PROCESSING"] },
+          batchId: { not: null },
+        },
+        select: { batchId: true },
+      });
+
+      if (activeJob?.batchId) {
+        batchId = activeJob.batchId;
+      } else {
+        // New intentional request receives a fresh batch ID
+        batchId = `batch_${randomBytes(8).toString("hex")}`;
+      }
+    }
+
+    const eligible = await this.repository.findLeadsForBriefGeneration(
+      organizationId,
+      campaignId,
+      leadIds,
+      force
+    );
+
     const skipped = leadIds.length - eligible.length;
+    if (eligible.length === 0) {
+      return { dispatched: 0, skipped, batchId };
+    }
+
+    // 2. Reserve credits for the batch (5 credits per eligible brief)
+    const idempotencyKey = `res:s2:${organizationId}:${campaignId}:batch:${batchId}`;
+    const estimatedCredits = eligible.length * CREDIT_RATES.BRIEF;
+
+    await this.creditService.reserve({
+      organizationId,
+      campaignId,
+      batchId,
+      idempotencyKey,
+      estimatedCredits,
+    });
+
+    let dispatched = 0;
 
     for (const lead of eligible) {
       let job = await prisma.job.findFirst({
-        where: { leadId: lead.id, campaignId, kind: "INTERPRET" },
+        where: { leadId: lead.id, campaignId, kind: "INTERPRET", batchId },
         orderBy: { createdAt: "desc" },
       });
       if (!job) {
         job = await prisma.job.create({
-          data: { campaignId, organizationId, leadId: lead.id, kind: "INTERPRET", status: "PENDING" },
+          data: {
+            campaignId,
+            organizationId,
+            leadId: lead.id,
+            batchId,
+            kind: "INTERPRET",
+            status: "PENDING",
+          },
         });
       }
       if (!job.dispatchedAt && job.status !== "COMPLETED" && job.status !== "CANCELLED") {
@@ -236,7 +298,7 @@ export class LeadService {
       });
     }
 
-    return { dispatched, skipped };
+    return { dispatched, skipped, batchId };
   }
 
   async exportCsv(

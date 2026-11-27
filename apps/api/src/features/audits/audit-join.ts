@@ -2,6 +2,7 @@ import { AuditModule, AuditStatus, PrismaClient } from "@prisma/client";
 import { AuditJobPayload } from "@plugins/queue/queue.types";
 import { JobPublisher } from "./audit-scheduler";
 import { campaignOutcome, leadAuditStatus, REQUIRED_MODULES } from "./join";
+import { CreditRepository } from "@features/billing/credit.repository";
 
 export async function publishIfReady(
   prisma: PrismaClient,
@@ -45,6 +46,17 @@ export async function publishIfReady(
       data: { auditStatus: status },
     });
 
+    // 1. GATE: Verify discovery job has finished before evaluating campaign completion
+    const discoverJob = await tx.job.findFirst({
+      where: { campaignId: payload.campaignId, kind: "DISCOVER" },
+      orderBy: { createdAt: "desc" },
+    });
+    if (!discoverJob || discoverJob.status !== "COMPLETED") {
+      console.log(`[JoinBarrier.publishIfReady] ⏳ Discovery job still running for campaign ${payload.campaignId}; skipping campaign settlement.`);
+      return null;
+    }
+
+    // 2. Verify all campaign leads have terminal auditStatus
     const leads = await tx.campaignLead.findMany({
       where: { campaignId: payload.campaignId },
       select: { auditStatus: true },
@@ -52,10 +64,21 @@ export async function publishIfReady(
     const nextCampaign = campaignOutcome(leads.map((lead) => lead.auditStatus));
     if (nextCampaign) {
       console.log(`[JoinBarrier.publishIfReady] 🏆 All campaign leads evaluated! Campaign status -> "${nextCampaign}"`);
-      await tx.campaign.updateMany({
+      const won = await tx.campaign.updateMany({
         where: { id: payload.campaignId, status: { in: ["PROCESSING", "DISCOVERING"] } },
         data: { status: nextCampaign },
       });
+
+      // 3. ATOMIC SHARED SETTLEMENT: Winning worker settles Stage 1 reservation in same transaction
+      if (won.count === 1) {
+        console.log(`[JoinBarrier.publishIfReady] 💳 Coordinating atomic Stage 1 settlement for run ${discoverJob.id}...`);
+        const creditRepo = new CreditRepository(prisma);
+        await creditRepo.settleStage1InTx(tx, {
+          organizationId: payload.organizationId,
+          campaignId: payload.campaignId,
+          runId: discoverJob.id,
+        });
+      }
     }
     return null;
   });

@@ -43,6 +43,8 @@ export type BulkLeadsInput = z.infer<typeof bulkLeadsSchema>;
 // ---- Brief generation ----
 export const generateBriefSchema = z.object({
   leadIds: z.array(z.string().min(1)).min(1).max(50),
+  batchId: z.string().trim().min(1).max(128).optional(),
+  force: z.boolean().optional(),
 });
 export type GenerateBriefInput = z.infer<typeof generateBriefSchema>;
 

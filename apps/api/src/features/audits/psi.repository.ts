@@ -1,4 +1,4 @@
-import { PrismaClient } from "@prisma/client";
+import { Prisma, PrismaClient } from "@prisma/client";
 import { AuditJobPayload } from "@plugins/queue/queue.types";
 import { claimJob, JobClaim, releaseJob } from "@features/jobs/job-lock";
 import { publishIfReady } from "./audit-join";
@@ -65,15 +65,36 @@ export class PsiRepository {
     });
   }
 
-  async recordLighthouseUsage(organizationId: string, campaignId: string): Promise<void> {
-    await this.prisma.usageEvent.create({
-      data: {
-        organizationId,
-        campaignId,
-        kind: "LIGHTHOUSE_RUN",
-        quantity: 1,
-      },
-    });
+  async recordLighthouseUsage(
+    organizationId: string,
+    campaignId: string,
+    runId?: string,
+    leadId?: string,
+    jobId?: string
+  ): Promise<void> {
+    const idempotencyKey = runId && leadId
+      ? `usage:psi:${campaignId}:${runId}:${leadId}`
+      : undefined;
+
+    try {
+      await this.prisma.usageEvent.create({
+        data: {
+          organizationId,
+          campaignId,
+          runId: runId ?? null,
+          leadId: leadId ?? null,
+          jobId: jobId ?? null,
+          idempotencyKey,
+          kind: "LIGHTHOUSE_RUN",
+          quantity: 1,
+        },
+      });
+    } catch (err) {
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
+        return; // Idempotent ignore
+      }
+      throw err;
+    }
   }
 
   async markLeadUnreachable(leadId: string): Promise<void> {
