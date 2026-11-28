@@ -32,7 +32,11 @@ export class InterpretService {
         console.error(`[InterpretService.run] ❌ Interpret terminal failure:`, err);
         await this.repository.finishJob(payload.jobId, "FAILED", msg);
         if (payload.batchId) {
-          await this.checkBatchCompletion(payload.organizationId, payload.campaignId, payload.batchId);
+          await this.settleOrReleaseLeadItem(
+            "RELEASED",
+            payload,
+            `Stage 2 brief failed for lead ${payload.leadId}: ${msg.slice(0, 120)}`
+          );
         }
       } else {
         console.warn(`[InterpretService.run] ⚠️ Retrying after error: ${msg}`);
@@ -48,6 +52,13 @@ export class InterpretService {
     if (!lead || lead.campaign.status === "CANCELLED") {
       console.log(`[InterpretService.execute] 🛑 Campaign lead missing or cancelled`);
       await this.repository.finishJob(payload.jobId, "CANCELLED");
+      if (payload.batchId) {
+        await this.settleOrReleaseLeadItem(
+          "RELEASED",
+          payload,
+          `Stage 2 brief cancelled for lead ${payload.leadId}`
+        );
+      }
       return;
     }
 
@@ -94,6 +105,43 @@ export class InterpretService {
     await this.repository.finishJob(payload.jobId, "COMPLETED");
 
     if (payload.batchId) {
+      await this.settleOrReleaseLeadItem("CAPTURED", payload);
+    }
+  }
+
+  /**
+   * Phase D: Settles or releases an individual lead's Stage 2 reservation item immediately.
+   * Falls back to legacy batch-level settlement if the batch has no itemized rows.
+   */
+  private async settleOrReleaseLeadItem(
+    mode: "CAPTURED" | "RELEASED",
+    payload: AuditJobPayload,
+    reason?: string
+  ): Promise<void> {
+    if (!payload.batchId) return;
+    const creditRepo = new CreditRepository(this.repository.prisma);
+    const creditService = new CreditService(creditRepo);
+
+    const result =
+      mode === "CAPTURED"
+        ? await creditService.settleStage2Item({
+            organizationId: payload.organizationId,
+            campaignId: payload.campaignId,
+            batchId: payload.batchId,
+            leadId: payload.leadId,
+            jobId: payload.jobId,
+          })
+        : await creditService.releaseStage2Item({
+            organizationId: payload.organizationId,
+            campaignId: payload.campaignId,
+            batchId: payload.batchId,
+            leadId: payload.leadId,
+            jobId: payload.jobId,
+            reason,
+          });
+
+    if (!result) {
+      // Legacy pre-Phase-D batch without CreditReservationItem rows
       await this.checkBatchCompletion(payload.organizationId, payload.campaignId, payload.batchId);
     }
   }

@@ -301,6 +301,12 @@ enum ReservationStatus {
   NEEDS_RECONCILIATION
 }
 
+enum CreditReservationItemStatus {
+  PENDING
+  CAPTURED
+  RELEASED
+}
+
 enum PaymentStatus {
   PENDING
   SUCCEEDED
@@ -1344,14 +1350,34 @@ model CreditReservation {
   createdAt      DateTime          @default(now()) @db.Timestamptz
   updatedAt      DateTime          @updatedAt @db.Timestamptz
 
-  organization Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  organization Organization            @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   ledger       CreditLedger[]
+  items        CreditReservationItem[]
 
   @@index([organizationId, status, createdAt])
   @@index([campaignId, runId])
   @@index([batchId])
   @@index([jobId])
   @@map("credit_reservation")
+}
+
+model CreditReservationItem {
+  id            String                      @id @default(cuid())
+  reservationId String
+  leadId        String
+  jobId         String?
+  credits       Int
+  status        CreditReservationItemStatus @default(PENDING)
+  settledAt     DateTime?             @db.Timestamptz
+  createdAt     DateTime              @default(now()) @db.Timestamptz
+  updatedAt     DateTime              @updatedAt @db.Timestamptz
+
+  reservation CreditReservation @relation(fields: [reservationId], references: [id], onDelete: Cascade)
+
+  @@unique([reservationId, leadId])
+  @@index([reservationId, status])
+  @@index([leadId])
+  @@map("credit_reservation_item")
 }
 
 model CreditLedger {

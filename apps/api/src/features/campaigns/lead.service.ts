@@ -6,7 +6,7 @@ import { BulkLeadsInput, LeadsQuery, UpdateLeadInput } from "./lead.schemas";
 import { JobDispatcher } from "@features/jobs/job-dispatcher";
 import { CreditRepository } from "@features/billing/credit.repository";
 import { CreditService } from "@features/billing/credit.service";
-import { estimateStage2Cost } from "@features/billing/credit.types";
+import { CREDIT_RATES, CreateReservationItemInput, estimateStage2Cost } from "@features/billing/credit.types";
 
 // ---------------------------------------------------------------------------
 // CSV injection sanitization: prefix dangerous chars with a tab
@@ -275,7 +275,7 @@ export class LeadService {
           eligibleLeadCount: eligible.length,
         });
 
-        await this.creditService.reserveInTx(tx, account, {
+        const reservation = await this.creditService.reserveInTx(tx, account, {
           organizationId,
           campaignId,
           batchId: resolvedBatchId,
@@ -283,8 +283,9 @@ export class LeadService {
           estimatedCredits,
         });
 
-        // 5. Create INTERPRET jobs & mark aiStatus = PENDING atomically
+        // 5. Create INTERPRET jobs, reservation items & mark aiStatus = PENDING atomically
         const dispatchQueue: string[] = [];
+        const reservationItems: CreateReservationItemInput[] = [];
         let dispatchedCount = 0;
 
         for (const lead of eligible) {
@@ -304,11 +305,19 @@ export class LeadService {
               },
             });
           }
+          reservationItems.push({
+            reservationId: reservation.id,
+            leadId: lead.id,
+            jobId: job.id,
+            credits: CREDIT_RATES.BRIEF,
+          });
           if (!job.dispatchedAt && job.status !== "COMPLETED" && job.status !== "CANCELLED") {
             dispatchQueue.push(job.id);
           }
           dispatchedCount++;
         }
+
+        await this.creditRepo.createReservationItems(tx, reservationItems);
 
         await tx.campaignLead.updateMany({
           where: { id: { in: eligible.map((l) => l.id) } },

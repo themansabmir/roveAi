@@ -1,8 +1,10 @@
-import { Prisma, PrismaClient, ReservationStatus } from "@prisma/client";
+import { CreditReservationItemStatus, Prisma, PrismaClient, ReservationStatus } from "@prisma/client";
 import {
+  CreateReservationItemInput,
   CreditAccountView,
   CreditLedgerView,
   CreditPackView,
+  CreditReservationItemView,
   CreditReservationView,
   ReserveCreditInput,
 } from "./credit.types";
@@ -375,5 +377,87 @@ export class CreditRepository {
 
   isUniqueViolation(err: unknown): boolean {
     return err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002";
+  }
+
+  // -------------------------------------------------------------------------
+  // Phase D — Individual Lead-Level Reservation Item Methods
+  // -------------------------------------------------------------------------
+
+  async createReservationItems(
+    tx: Prisma.TransactionClient,
+    items: CreateReservationItemInput[]
+  ): Promise<void> {
+    if (items.length === 0) return;
+    await tx.creditReservationItem.createMany({
+      data: items.map((item) => ({
+        reservationId: item.reservationId,
+        leadId: item.leadId,
+        jobId: item.jobId ?? null,
+        credits: item.credits,
+        status: "PENDING",
+      })),
+      skipDuplicates: true,
+    });
+  }
+
+  async findReservationItem(
+    client: DbClient,
+    reservationId: string,
+    leadId: string
+  ): Promise<CreditReservationItemView | null> {
+    return client.creditReservationItem.findUnique({
+      where: {
+        reservationId_leadId: { reservationId, leadId },
+      },
+    });
+  }
+
+  async updateReservationItem(
+    tx: Prisma.TransactionClient,
+    itemId: string,
+    data: {
+      status: CreditReservationItemStatus;
+      settledAt?: Date | null;
+      jobId?: string | null;
+    }
+  ): Promise<CreditReservationItemView> {
+    return tx.creditReservationItem.update({
+      where: { id: itemId },
+      data,
+    });
+  }
+
+  async countPendingReservationItems(
+    client: DbClient,
+    reservationId: string
+  ): Promise<number> {
+    return client.creditReservationItem.count({
+      where: {
+        reservationId,
+        status: "PENDING",
+      },
+    });
+  }
+
+  async countReservationItems(
+    client: DbClient,
+    reservationId: string
+  ): Promise<number> {
+    return client.creditReservationItem.count({
+      where: { reservationId },
+    });
+  }
+
+  async findPendingReservationItems(
+    client: DbClient,
+    reservationId: string
+  ): Promise<CreditReservationItemView[]> {
+    return client.creditReservationItem.findMany({
+      where: {
+        reservationId,
+        status: "PENDING",
+      },
+      orderBy: { createdAt: "asc" },
+    });
   }
 }

@@ -1,4 +1,4 @@
-import { CreditTxKind, ReservationStatus } from "@prisma/client";
+import { CreditReservationItemStatus, CreditTxKind, ReservationStatus } from "@prisma/client";
 import { BadRequestError } from "@core/errors";
 
 // Re-export shared billing constants and estimation functions
@@ -198,4 +198,52 @@ export interface Stage2EstimationView {
     sufficient: boolean;
     needsReconciliation: boolean;
   };
+}
+
+// ---------------------------------------------------------------------------
+// Phase D — Individual Lead-Level Stage 2 Settlement Types
+// ---------------------------------------------------------------------------
+
+export interface CreditReservationItemView {
+  id: string;
+  reservationId: string;
+  leadId: string;
+  jobId: string | null;
+  credits: number;
+  status: CreditReservationItemStatus;
+  settledAt: Date | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface CreateReservationItemInput {
+  reservationId: string;
+  leadId: string;
+  jobId?: string;
+  credits: number;
+}
+
+export interface Stage2ItemSettlementInput {
+  organizationId: string;
+  campaignId: string;
+  batchId: string;
+  leadId: string;
+  jobId?: string;
+}
+
+export interface Stage2ItemReleaseInput {
+  organizationId: string;
+  campaignId: string;
+  batchId: string;
+  leadId: string;
+  jobId?: string;
+  reason?: string;
+}
+
+export interface Stage2ItemSettlementResult {
+  item: CreditReservationItemView;
+  reservation: CreditReservationView;
+  settledCredits: number;
+  releasedCredits: number;
+  parentFinalized: boolean;
 }

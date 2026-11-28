@@ -19,6 +19,9 @@ import {
   ReleaseCreditInput,
   ReserveCreditInput,
   Stage1SettlementResult,
+  Stage2ItemReleaseInput,
+  Stage2ItemSettlementInput,
+  Stage2ItemSettlementResult,
   Stage2SettlementResult,
   Stage1EstimationView,
   Stage2EstimationView,
@@ -723,6 +726,151 @@ export class CreditService {
   }
 
   /**
+   * Settles a single lead's Stage 2 brief reservation item (5 credits).
+   * Idempotent: safe on worker retries. Returns null for legacy batches without items.
+   */
+  async settleStage2Item(
+    input: Stage2ItemSettlementInput
+  ): Promise<Stage2ItemSettlementResult | null> {
+    return this.resolveStage2Item("CAPTURED", {
+      ...input,
+      reason: `Stage 2 brief generated for lead ${input.leadId} (batch ${input.batchId})`,
+    });
+  }
+
+  /**
+   * Releases a single lead's Stage 2 brief reservation item back to available balance.
+   * Idempotent: safe on worker retries. Returns null for legacy batches without items.
+   */
+  async releaseStage2Item(
+    input: Stage2ItemReleaseInput
+  ): Promise<Stage2ItemSettlementResult | null> {
+    return this.resolveStage2Item("RELEASED", {
+      ...input,
+      reason:
+        input.reason ??
+        `Stage 2 brief failed/cancelled for lead ${input.leadId} (batch ${input.batchId})`,
+    });
+  }
+
+  /**
+   * Atomically captures or releases a single Stage 2 CreditReservationItem
+   * using wallet-first locking order and auto-finalizes the parent reservation
+   * once no PENDING items remain.
+   */
+  private async resolveStage2Item(
+    mode: "CAPTURED" | "RELEASED",
+    params: {
+      organizationId: string;
+      campaignId: string;
+      batchId: string;
+      leadId: string;
+      jobId?: string;
+      reason: string;
+    }
+  ): Promise<Stage2ItemSettlementResult | null> {
+    return this.repository.prisma.$transaction(
+      async (tx) => {
+        const account = await this.repository.getAccountForUpdate(tx, params.organizationId);
+        if (!account) throw new NotFoundError("Credit account not found.");
+
+        const reservation = await tx.creditReservation.findFirst({
+          where: {
+            organizationId: params.organizationId,
+            campaignId: params.campaignId,
+            batchId: params.batchId,
+          },
+          orderBy: { createdAt: "desc" },
+        });
+        if (!reservation) {
+          return null;
+        }
+
+        const item = await this.repository.findReservationItem(tx, reservation.id, params.leadId);
+        if (!item) {
+          return null;
+        }
+
+        // Idempotent return if this lead's item was already settled or released
+        if (item.status !== "PENDING") {
+          return {
+            item,
+            reservation,
+            settledCredits: item.status === "CAPTURED" ? item.credits : 0,
+            releasedCredits: item.status === "RELEASED" ? item.credits : 0,
+            parentFinalized: reservation.status !== "OPEN",
+          };
+        }
+
+        if (reservation.status !== "OPEN") {
+          throw new ConflictError(
+            `Cannot resolve item ${item.id} because parent reservation ${reservation.id} is ${reservation.status}.`
+          );
+        }
+
+        const newReserved = account.reserved - item.credits;
+        if (newReserved < 0) {
+          logger.error(
+            {
+              organizationId: params.organizationId,
+              reserved: account.reserved,
+              itemCredits: item.credits,
+              leadId: params.leadId,
+            },
+            "Invariant violation: reserved would go negative on Stage 2 item resolution"
+          );
+        }
+
+        const isCapture = mode === "CAPTURED";
+        const newBalance = isCapture ? account.balance : account.balance + item.credits;
+
+        await this.repository.updateAccount(tx, params.organizationId, {
+          balance: newBalance,
+          reserved: Math.max(newReserved, 0),
+        });
+
+        const updatedItem = await this.repository.updateReservationItem(tx, item.id, {
+          status: mode,
+          settledAt: new Date(),
+          jobId: params.jobId ?? item.jobId,
+        });
+
+        const newCaptured = isCapture ? reservation.captured + item.credits : reservation.captured;
+        const remainingPending = await this.repository.countPendingReservationItems(tx, reservation.id);
+        const parentFinalized = remainingPending === 0;
+        const parentStatus = parentFinalized
+          ? newCaptured > 0
+            ? "CAPTURED"
+            : "RELEASED"
+          : "OPEN";
+
+        const updatedReservation = await this.repository.updateReservation(tx, reservation.id, {
+          captured: newCaptured,
+          status: parentStatus,
+        });
+
+        await this.repository.appendLedger(tx, {
+          organizationId: params.organizationId,
+          kind: isCapture ? "COMMIT" : "RELEASE",
+          amount: isCapture ? -item.credits : 0,
+          balanceAfter: newBalance,
+          reason: params.reason,
+          reservationId: reservation.id,
+        });
+
+        return {
+          item: updatedItem,
+          reservation: updatedReservation,
+          settledCredits: isCapture ? item.credits : 0,
+          releasedCredits: isCapture ? 0 : item.credits,
+          parentFinalized,
+        };
+      },
+      { maxWait: 15000, timeout: 15000 }
+    );
+  }
+
+  /**
    * Sweeps and recovers OPEN reservations older than 24 hours.
    * Protects genuinely active work by inspecting lease timestamps and campaign lifecycle.
    */
@@ -784,11 +932,29 @@ export class CreditService {
 
       // Safe to recover
       try {
-        await this.release({
-          organizationId: res.organizationId,
-          reservationId: res.id,
-          reason: `Stale reservation recovered (> ${olderThanHours}h abandoned)`,
-        });
+        const itemCount = await this.repository.countReservationItems(this.repository.prisma, res.id);
+        if (itemCount > 0 && res.campaignId && res.batchId) {
+          const pendingItems = await this.repository.findPendingReservationItems(
+            this.repository.prisma,
+            res.id
+          );
+          for (const pending of pendingItems) {
+            await this.releaseStage2Item({
+              organizationId: res.organizationId,
+              campaignId: res.campaignId,
+              batchId: res.batchId,
+              leadId: pending.leadId,
+              jobId: pending.jobId ?? undefined,
+              reason: `Stale reservation item recovered (> ${olderThanHours}h abandoned)`,
+            });
+          }
+        } else {
+          await this.release({
+            organizationId: res.organizationId,
+            reservationId: res.id,
+            reason: `Stale reservation recovered (> ${olderThanHours}h abandoned)`,
+          });
+        }
         recoveredCount++;
         logger.info(
           { reservationId: res.id, organizationId: res.organizationId },

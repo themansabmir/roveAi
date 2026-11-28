@@ -904,7 +904,7 @@ describe.skipIf(!hasRealDb)("Credit Engine & Invariant (Database Integration Tes
     async () => {
     const { CampaignRepository } = await import("@features/campaigns/campaign.repository");
     const { CampaignService } = await import("@features/campaigns/campaign.service");
-    const mockQueue = { enqueue: async () => "q_1", stop: async () => {} } as any;
+    const mockQueue = { enqueue: async () => "q_1", publish: async () => "q_1", stop: async () => {} } as any;
     const campaignRepo = new CampaignRepository(prisma);
     const campaignService = new CampaignService(campaignRepo, mockQueue, creditService);
 
@@ -992,7 +992,7 @@ describe.skipIf(!hasRealDb)("Credit Engine & Invariant (Database Integration Tes
     const { CampaignRepository } = await import("@features/campaigns/campaign.repository");
     const { LeadService } = await import("@features/campaigns/lead.service");
     const { JobDispatcher } = await import("@features/jobs/job-dispatcher");
-    const mockQueue = { enqueue: async () => "q_1", stop: async () => {} } as any;
+    const mockQueue = { enqueue: async () => "q_1", publish: async () => "q_1", stop: async () => {} } as any;
     const campaignRepo = new CampaignRepository(prisma);
     const leadService = new LeadService(campaignRepo, creditService);
     const dispatcher = new JobDispatcher(prisma, mockQueue);
@@ -1078,6 +1078,225 @@ describe.skipIf(!hasRealDb)("Credit Engine & Invariant (Database Integration Tes
     expect(richAccount?.balance).toBe(45); // 50 - 5, not 50 - 10
     expect(richAccount?.reserved).toBe(5);
     await assertLedgerInvariant(orgRich);
+  });
+
+  it("Phase D: LeadService creates CreditReservationItem rows and settles/releases per lead incrementally", async () => {
+    const { CampaignRepository } = await import("@features/campaigns/campaign.repository");
+    const { LeadService } = await import("@features/campaigns/lead.service");
+    const { JobDispatcher } = await import("@features/jobs/job-dispatcher");
+    const mockQueue = { enqueue: async () => "q_1", publish: async () => "q_1", stop: async () => {} } as any;
+    const campaignRepo = new CampaignRepository(prisma);
+    const leadService = new LeadService(campaignRepo, creditService);
+    const dispatcher = new JobDispatcher(prisma, mockQueue);
+
+    const orgId = await createTestWallet(100);
+    const camp = await prisma.campaign.create({
+      data: {
+        organizationId: orgId,
+        niche: "Plumbing",
+        serviceType: "SEO",
+        city: "Austin",
+        region: "TX",
+        country: "US",
+        maxLeads: 10,
+      },
+    });
+
+    const ts = Date.now();
+    await prisma.business.createMany({
+      data: Array.from({ length: 4 }, (_, i) => ({
+        organizationId: orgId,
+        name: `Plumber ${i}`,
+        normalizedName: `plumber ${i}`,
+        city: "Austin",
+        region: "TX",
+        country: "US",
+        provider: "apify",
+        providerId: `pid_d_${i}_${ts}_${Math.random()}`,
+        websiteClass: "OWNED_SITE",
+      })),
+    });
+    const businesses = await prisma.business.findMany({
+      where: { organizationId: orgId },
+      orderBy: { name: "asc" },
+    });
+    await prisma.campaignLead.createMany({
+      data: businesses.map((biz) => ({
+        campaignId: camp.id,
+        businessId: biz.id,
+        auditStatus: "COMPLETED",
+        aiStatus: "SKIPPED_GATE",
+      })),
+    });
+    const leadRows = await prisma.campaignLead.findMany({ where: { campaignId: camp.id } });
+    const leadIds = leadRows.map((l) => l.id);
+
+    // 1. Reserve 4 leads (20 credits)
+    const dispatchRes = await leadService.generateBriefs(orgId, camp.id, leadIds, dispatcher);
+    expect(dispatchRes.dispatched).toBe(4);
+
+    let acc = await creditRepo.getAccount(orgId);
+    expect(acc?.balance).toBe(80);
+    expect(acc?.reserved).toBe(20);
+
+    const reservation = await creditRepo.findActiveReservationForBatch(orgId, camp.id, dispatchRes.batchId);
+    expect(reservation).not.toBeNull();
+    const itemCount = await creditRepo.countReservationItems(prisma, reservation!.id);
+    expect(itemCount).toBe(4);
+
+    // 2. Settle 2 leads incrementally
+    for (let i = 0; i < 2; i++) {
+      const res = await creditService.settleStage2Item({
+        organizationId: orgId,
+        campaignId: camp.id,
+        batchId: dispatchRes.batchId,
+        leadId: leadIds[i]!,
+      });
+      expect(res).not.toBeNull();
+      expect(res!.item.status).toBe("CAPTURED");
+      expect(res!.settledCredits).toBe(5);
+      expect(res!.parentFinalized).toBe(false);
+    }
+
+    acc = await creditRepo.getAccount(orgId);
+    expect(acc?.balance).toBe(80); // still 80 while 2 remain pending
+    expect(acc?.reserved).toBe(10); // only 2 * 5 = 10 still reserved
+
+    // 3. Release 1 failed lead immediately -> balance jumps to 85 before last lead finishes
+    const rel1 = await creditService.releaseStage2Item({
+      organizationId: orgId,
+      campaignId: camp.id,
+      batchId: dispatchRes.batchId,
+      leadId: leadIds[2]!,
+      reason: "Lead 2 failed",
+    });
+    expect(rel1!.item.status).toBe("RELEASED");
+    expect(rel1!.releasedCredits).toBe(5);
+    expect(rel1!.parentFinalized).toBe(false);
+
+    acc = await creditRepo.getAccount(orgId);
+    expect(acc?.balance).toBe(85);
+    expect(acc?.reserved).toBe(5);
+
+    // 4. Release 4th lead -> parent finalizes as CAPTURED (10 captured, 10 released)
+    const rel2 = await creditService.releaseStage2Item({
+      organizationId: orgId,
+      campaignId: camp.id,
+      batchId: dispatchRes.batchId,
+      leadId: leadIds[3]!,
+      reason: "Lead 3 failed",
+    });
+    expect(rel2!.parentFinalized).toBe(true);
+    expect(rel2!.reservation.status).toBe("CAPTURED");
+    expect(rel2!.reservation.captured).toBe(10);
+
+    acc = await creditRepo.getAccount(orgId);
+    expect(acc?.balance).toBe(90); // 100 - 10
+    expect(acc?.reserved).toBe(0);
+
+    // 5. Idempotent retry on settled & released items -> no wallet or ledger drift
+    const retrySettle = await creditService.settleStage2Item({
+      organizationId: orgId,
+      campaignId: camp.id,
+      batchId: dispatchRes.batchId,
+      leadId: leadIds[0]!,
+    });
+    expect(retrySettle!.item.status).toBe("CAPTURED");
+    const retryRelease = await creditService.releaseStage2Item({
+      organizationId: orgId,
+      campaignId: camp.id,
+      batchId: dispatchRes.batchId,
+      leadId: leadIds[3]!,
+    });
+    expect(retryRelease!.item.status).toBe("RELEASED");
+
+    acc = await creditRepo.getAccount(orgId);
+    expect(acc?.balance).toBe(90);
+    expect(acc?.reserved).toBe(0);
+    await assertLedgerInvariant(orgId);
+  });
+
+  it("Phase D: handles concurrent worker settlements and all-failed batch release", async () => {
+    const { CampaignRepository } = await import("@features/campaigns/campaign.repository");
+    const { LeadService } = await import("@features/campaigns/lead.service");
+    const { JobDispatcher } = await import("@features/jobs/job-dispatcher");
+    const mockQueue = { enqueue: async () => "q_1", publish: async () => "q_1", stop: async () => {} } as any;
+    const campaignRepo = new CampaignRepository(prisma);
+    const leadService = new LeadService(campaignRepo, creditService);
+    const dispatcher = new JobDispatcher(prisma, mockQueue);
+
+    const orgId = await createTestWallet(50);
+    const camp = await prisma.campaign.create({
+      data: {
+        organizationId: orgId,
+        niche: "Roofing",
+        serviceType: "SEO",
+        city: "Austin",
+        region: "TX",
+        country: "US",
+        maxLeads: 5,
+      },
+    });
+
+    const ts = Date.now();
+    await prisma.business.createMany({
+      data: Array.from({ length: 4 }, (_, i) => ({
+        organizationId: orgId,
+        name: `Roofer ${i}`,
+        normalizedName: `roofer ${i}`,
+        city: "Austin",
+        region: "TX",
+        country: "US",
+        provider: "apify",
+        providerId: `pid_c_${i}_${ts}_${Math.random()}`,
+        websiteClass: "OWNED_SITE",
+      })),
+    });
+    const businesses = await prisma.business.findMany({
+      where: { organizationId: orgId },
+      orderBy: { name: "asc" },
+    });
+    await prisma.campaignLead.createMany({
+      data: businesses.map((biz) => ({
+        campaignId: camp.id,
+        businessId: biz.id,
+        auditStatus: "COMPLETED",
+        aiStatus: "SKIPPED_GATE",
+      })),
+    });
+    const leads = (await prisma.campaignLead.findMany({ where: { campaignId: camp.id } })).map((l) => l.id);
+
+    // Batch 1: 4 leads run concurrently (2 succeed, 2 fail)
+    const batch1 = await leadService.generateBriefs(orgId, camp.id, leads, dispatcher);
+    await Promise.all([
+      creditService.settleStage2Item({ organizationId: orgId, campaignId: camp.id, batchId: batch1.batchId, leadId: leads[0]! }),
+      creditService.settleStage2Item({ organizationId: orgId, campaignId: camp.id, batchId: batch1.batchId, leadId: leads[1]! }),
+      creditService.releaseStage2Item({ organizationId: orgId, campaignId: camp.id, batchId: batch1.batchId, leadId: leads[2]! }),
+      creditService.releaseStage2Item({ organizationId: orgId, campaignId: camp.id, batchId: batch1.batchId, leadId: leads[3]! }),
+    ]);
+
+    const accAfterBatch1 = await creditRepo.getAccount(orgId);
+    expect(accAfterBatch1?.balance).toBe(40); // 50 - 10
+    expect(accAfterBatch1?.reserved).toBe(0);
+    await assertLedgerInvariant(orgId);
+
+    // Batch 2: single lead fails in a new batch -> parent finalizes as RELEASED
+    const batch2Id = `batch2_${Date.now()}`;
+    const batch2 = await leadService.generateBriefs(orgId, camp.id, [leads[3]!], dispatcher, batch2Id);
+    const allFailRes = await creditService.releaseStage2Item({
+      organizationId: orgId,
+      campaignId: camp.id,
+      batchId: batch2.batchId,
+      leadId: leads[3]!,
+    });
+    expect(allFailRes!.parentFinalized).toBe(true);
+    expect(allFailRes!.reservation.status).toBe("RELEASED");
+    expect(allFailRes!.reservation.captured).toBe(0);
+
+    const accFinal = await creditRepo.getAccount(orgId);
+    expect(accFinal?.balance).toBe(40);
+    expect(accFinal?.reserved).toBe(0);
+    await assertLedgerInvariant(orgId);
   });
 });
 
