@@ -283,6 +283,36 @@ export class CreditRepository {
   }
 
   /**
+   * Returns current calendar-month Maps record usage and limit for an organization.
+   */
+  async getMonthlyMapsQuota(
+    organizationId: string,
+    now = new Date(),
+    client: DbClient = this.prisma
+  ): Promise<{ used: number; limit: number }> {
+    const startOfMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+    const [usageAgg, org] = await Promise.all([
+      client.usageEvent.aggregate({
+        where: {
+          organizationId,
+          kind: "MAPS_RECORD",
+          createdAt: { gte: startOfMonth },
+        },
+        _sum: { quantity: true },
+      }),
+      client.organization.findUnique({
+        where: { id: organizationId },
+        select: { mapsRecordLimit: true },
+      }),
+    ]);
+
+    return {
+      used: usageAgg._sum.quantity ?? 0,
+      limit: org?.mapsRecordLimit ?? 1000,
+    };
+  }
+
+  /**
    * Counts leads eligible for Stage 2 brief generation (pre-flight estimation).
    * Verifies campaign ownership by organizationId.
    */

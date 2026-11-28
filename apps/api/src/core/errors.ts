@@ -61,6 +61,15 @@ export class PaymentRequiredError extends HttpError {
   }
 }
 
+export class QuotaExceededError extends HttpError {
+  constructor(
+    message = "Quota exceeded",
+    details?: unknown
+  ) {
+    super(400, "QUOTA_EXCEEDED", message, details);
+  }
+}
+
 export class InternalServerError extends HttpError {
   constructor(message = "Internal server error") {
     super(500, "INTERNAL_ERROR", message);

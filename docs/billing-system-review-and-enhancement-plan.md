@@ -168,51 +168,48 @@ In `feat/billingUsage`, when actual usage exceeds estimated reservations during 
 ```mermaid
 flowchart TD
     PhaseA["Phase A: Billing APIs, CreditPack & Overdraft Refactor"] --> PhaseB["Phase B: Two-Stage Pre-Flight Estimation & Validation"]
-    PhaseC["Phase C: Rolling 30-Day Discovery Quota"]
-    PhaseB --> PhaseC
+    PhaseB --> PhaseC["Phase C: Calendar-Month Discovery Quota & Guardrails"]
     PhaseC --> PhaseD["Phase D: Individual Lead-Level Stage 2 Settlement"]
     PhaseD --> PhaseE["Phase E: Customer Dashboard & Frontend Gating"]
     PhaseE --> PhaseF["Phase F: Stripe Checkout & Final Hardening"]
 ```
 
-### Phase A: Billing APIs, CreditPack Functionality & Overdraft Refactor
+### Phase A: Billing APIs, CreditPack Functionality & Overdraft Refactor (Completed)
 - **Goals:**
   - Eliminate negative balances and account freezing due to overdrafts.
   - Implement customer-facing HTTP routes for packages, balance inquiries, and ledger history.
-- **Files to Modify/Create:**
-  - Create `apps/api/src/features/billing/credit.controller.ts`
-  - Create `apps/api/src/features/billing/credit.routes.ts`
-  - Modify `apps/api/src/features/billing/CreditService.ts`
-  - Modify `apps/api/src/features/billing/CreditRepository.ts`
-  - Modify `apps/api/src/features/billing/index.ts`
-- **Acceptance Criteria:**
-  - Balance inquiries return `{ balance, reserved, available }` accurately.
-  - Attempting to commit usage exceeding available balance throws `InsufficientBalanceError` and does NOT create a negative balance.
-  - `pnpm --filter api test apps/api/src/features/billing/__tests__/CreditService.test.ts` passes 100%.
+- **Files Modified/Created:**
+  - `apps/api/src/features/billing/credit.controller.ts`
+  - `apps/api/src/features/billing/credit.routes.ts`
+  - `apps/api/src/features/billing/credit.service.ts`
+  - `apps/api/src/features/billing/credit.repository.ts`
+  - `apps/api/src/features/billing/credit.types.ts`
+  - `docs/phase-a-billing-implementation.md`
 
-### Phase B: Stage 1 & Stage 2 Pre-flight Estimation & Backend Validation
+### Phase B: Stage 1 & Stage 2 Pre-flight Estimation & Backend Validation (Completed)
 - **Goals:**
-  - Implement calculation endpoints for Campaign launch and Brief generation.
+  - Create shared `@rove/billing-shared` workspace package for resource pricing and calculation logic.
+  - Implement pre-flight estimation endpoints for Campaign launch (`/estimate/stage1`) and Brief generation (`/estimate/stage2`).
   - Enforce atomic balance validation at `CampaignService.run()` and `LeadService.generateBriefs()`.
-- **Files to Modify/Create:**
-  - Create `apps/api/src/features/billing/estimation.service.ts`
-  - Update `apps/api/src/features/campaigns/CampaignService.ts`
-  - Update `apps/api/src/features/campaigns/LeadService.ts`
-- **Acceptance Criteria:**
-  - Pre-flight estimation math strictly mirrors `pricing.ts`.
-  - Backend atomically rejects execution when available balance is lower than required reservation.
+- **Files Modified/Created:**
+  - `packages/billing-shared/`
+  - `apps/api/src/features/billing/credit.service.ts`
+  - `apps/api/src/features/campaigns/campaign.service.ts`
+  - `apps/api/src/features/campaigns/lead.service.ts`
+  - `docs/phase-b-preflight-estimation.md`
 
-### Phase C: Rolling 30-Day Discovery Quota
+### Phase C: Calendar-Month Discovery Quota & Guardrails (Completed)
 - **Goals:**
-  - Implement Maps discovery rate limits on a rolling 30-day window per workspace.
+  - Maintain predictable calendar-month boundary (`startOfUtcMonth`) for Maps discovery ceilings per workspace.
   - Keep discovery quota completely decoupled from purchased credit balance.
-- **Files to Modify/Create:**
-  - Add schema model `MapsDiscoveryUsage` via safe forward migration.
-  - Create `apps/api/src/features/billing/quota.service.ts`
-  - Integrate quota check into `DiscoveryService.ts`.
-- **Acceptance Criteria:**
-  - Rolling window accurately aggregates usage within $T - 30\text{ days}$.
-  - Exceeding monthly discovery quota blocks new discovery requests with `DiscoveryQuotaExceededError`.
+  - Surface pre-flight discovery quota visibility in `POST /billing/estimate/stage1`.
+  - Introduce structured `QuotaExceededError` (`QUOTA_EXCEEDED`) with usage details.
+- **Files Modified/Created:**
+  - `apps/api/src/core/errors.ts` (`QuotaExceededError`)
+  - `apps/api/src/features/billing/credit.repository.ts` (`getMonthlyMapsQuota`)
+  - `apps/api/src/features/billing/credit.service.ts` (`estimateStage1` quota payload)
+  - `apps/api/src/features/campaigns/campaign.service.ts`
+  - `docs/phase-c-discovery-quota.md`
 
 ### Phase D: Individual Lead-Level Stage 2 Settlement
 - **Goals:**

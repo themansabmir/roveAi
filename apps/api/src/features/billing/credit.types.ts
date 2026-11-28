@@ -174,6 +174,13 @@ export interface Stage1EstimationView {
     sufficient: boolean;
     needsReconciliation: boolean;
   };
+  quota: {
+    limit: number;
+    used: number;
+    remaining: number;
+    requested: number;
+    sufficient: boolean;
+  };
 }
 
 /** Response view for POST /billing/estimate/stage2. */

@@ -90,6 +90,12 @@ function createTestApp(opts: {
     creditReservation: {
       aggregate: vi.fn().mockResolvedValue({ _sum: { uncovered: 0 } }),
     },
+    usageEvent: {
+      aggregate: vi.fn().mockResolvedValue({ _sum: { quantity: 150 } }),
+    },
+    organization: {
+      findUnique: vi.fn().mockResolvedValue({ mapsRecordLimit: 1000 }),
+    },
     campaignLead: {
       count: vi.fn().mockResolvedValue(3),
     },
@@ -211,6 +217,13 @@ describe("Billing HTTP Routes", () => {
       sufficient: true,
       needsReconciliation: false,
     });
+    expect(res.body.data.quota).toEqual({
+      limit: 1000,
+      used: 150,
+      remaining: 850,
+      requested: 10,
+      sufficient: true,
+    });
   });
 
   it("POST /estimate/stage1 returns sufficient=false and shortfall when balance is insufficient", async () => {
@@ -242,6 +255,12 @@ describe("Billing HTTP Routes", () => {
         },
         creditReservation: {
           aggregate: vi.fn().mockResolvedValue({ _sum: { uncovered: 25 } }),
+        },
+        usageEvent: {
+          aggregate: vi.fn().mockResolvedValue({ _sum: { quantity: 0 } }),
+        },
+        organization: {
+          findUnique: vi.fn().mockResolvedValue({ mapsRecordLimit: 1000 }),
         },
       },
     });

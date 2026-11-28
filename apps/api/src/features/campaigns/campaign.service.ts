@@ -1,5 +1,5 @@
 import { WebsiteFilter } from "@prisma/client";
-import { BadRequestError, InternalServerError, NotFoundError } from "@core/errors";
+import { InternalServerError, NotFoundError, QuotaExceededError } from "@core/errors";
 import { loadConfig } from "@core/config";
 import { IQueueService } from "@plugins/queue/queue.types";
 import { hostOf } from "./normalize";
@@ -91,7 +91,15 @@ export class CampaignService {
     ]);
     if (used + existing.maxLeads > limit) {
       await this.repository.setCampaignStatus(campaignId, existing.status);
-      throw new BadRequestError("This run would exceed the monthly Maps record ceiling.");
+      throw new QuotaExceededError(
+        `This run would exceed the monthly Maps record ceiling (${used + existing.maxLeads} > ${limit}).`,
+        {
+          used,
+          limit,
+          requested: existing.maxLeads,
+          remaining: Math.max(0, limit - used),
+        }
+      );
     }
 
     // 4. Calculate Stage 1 estimated reservation using shared estimation logic

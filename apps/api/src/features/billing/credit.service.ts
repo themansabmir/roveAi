@@ -90,10 +90,13 @@ export class CreditService {
       );
     }
 
-    const uncoveredCredits = await this.repository.sumUncoveredReconciliation(
-      this.repository.prisma,
-      organizationId
-    );
+    const [uncoveredCredits, quota] = await Promise.all([
+      this.repository.sumUncoveredReconciliation(
+        this.repository.prisma,
+        organizationId
+      ),
+      this.repository.getMonthlyMapsQuota(organizationId),
+    ]);
 
     const config = loadConfig();
     const estimation = estimateStage1Cost({
@@ -107,7 +110,20 @@ export class CreditService {
       uncoveredCredits,
     });
 
-    return { estimation, preflight };
+    const quotaRemaining = Math.max(0, quota.limit - quota.used);
+    const quotaSufficient = quota.used + input.maxLeads <= quota.limit;
+
+    return {
+      estimation,
+      preflight,
+      quota: {
+        limit: quota.limit,
+        used: quota.used,
+        remaining: quotaRemaining,
+        requested: input.maxLeads,
+        sufficient: quotaSufficient,
+      },
+    };
   }
 
   /**

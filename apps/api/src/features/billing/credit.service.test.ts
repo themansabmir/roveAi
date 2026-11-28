@@ -829,6 +829,8 @@ describe.skipIf(!hasRealDb)("Credit Engine & Invariant (Database Integration Tes
     expect(s1Low.estimation.totalCredits).toBe(33); // 3 * (1 + 8 + 2)
     expect(s1Low.preflight.sufficient).toBe(true);
     expect(s1Low.preflight.shortfall).toBe(0);
+    expect(s1Low.quota.sufficient).toBe(true);
+    expect(s1Low.quota.requested).toBe(3);
 
     const s1High = await creditService.estimateStage1(orgId, { maxLeads: 10 });
     expect(s1High.estimation.totalCredits).toBe(110);
@@ -897,7 +899,9 @@ describe.skipIf(!hasRealDb)("Credit Engine & Invariant (Database Integration Tes
     expect(s2Forced.estimation.totalCredits).toBe(10);
   });
 
-  it("CampaignService.run() rolls back job creation on 402 PaymentRequiredError and handles concurrent runs safely", async () => {
+  it(
+    "CampaignService.run() rolls back job creation on 402 PaymentRequiredError and handles concurrent runs safely",
+    async () => {
     const { CampaignRepository } = await import("@features/campaigns/campaign.repository");
     const { CampaignService } = await import("@features/campaigns/campaign.service");
     const mockQueue = { enqueue: async () => "q_1", stop: async () => {} } as any;
@@ -929,7 +933,34 @@ describe.skipIf(!hasRealDb)("Credit Engine & Invariant (Database Integration Tes
     expect(poorAccount?.balance).toBe(10);
     expect(poorAccount?.reserved).toBe(0);
 
-    // 2. Concurrent campaign runs -> only 1 job and 1 reservation created
+    // 2. Maps monthly quota exceeded -> throws QuotaExceededError
+    const orgQuota = await createTestWallet(500);
+    // Lower mapsRecordLimit to 5
+    await prisma.organization.update({
+      where: { id: orgQuota },
+      data: { mapsRecordLimit: 5 },
+    });
+    const quotaCampaign = await prisma.campaign.create({
+      data: {
+        organizationId: orgQuota,
+        niche: "Roofing",
+        serviceType: "SEO",
+        city: "Austin",
+        region: "TX",
+        country: "US",
+        maxLeads: 10, // 10 > 5 limit
+        status: "DRAFT",
+      },
+    });
+    const { QuotaExceededError } = await import("@core/errors");
+    await expect(campaignService.run(orgQuota, quotaCampaign.id)).rejects.toThrow(QuotaExceededError);
+
+    const quotaEstimate = await creditService.estimateStage1(orgQuota, { maxLeads: 10 });
+    expect(quotaEstimate.quota.sufficient).toBe(false);
+    expect(quotaEstimate.quota.limit).toBe(5);
+    expect(quotaEstimate.quota.requested).toBe(10);
+
+    // 3. Concurrent campaign runs -> only 1 job and 1 reservation created
     const orgRich = await createTestWallet(200);
     const richCampaign = await prisma.campaign.create({
       data: {
@@ -955,7 +986,7 @@ describe.skipIf(!hasRealDb)("Credit Engine & Invariant (Database Integration Tes
     expect(richAccount?.balance).toBe(145); // 200 - 55, not 200 - 110
     expect(richAccount?.reserved).toBe(55);
     await assertLedgerInvariant(orgRich);
-  });
+  }, 60000);
 
   it("LeadService.generateBriefs() rolls back on 402 and serializes concurrent overlapping requests", async () => {
     const { CampaignRepository } = await import("@features/campaigns/campaign.repository");
