@@ -169,9 +169,9 @@ In `feat/billingUsage`, when actual usage exceeds estimated reservations during 
 flowchart TD
     PhaseA["Phase A: Billing APIs, CreditPack & Overdraft Refactor"] --> PhaseB["Phase B: Two-Stage Pre-Flight Estimation & Validation"]
     PhaseB --> PhaseC["Phase C: Calendar-Month Discovery Quota & Guardrails"]
-    PhaseC --> PhaseD["Phase D: Individual Lead-Level Stage 2 Settlement"]
-    PhaseD --> PhaseE["Phase E: Customer Dashboard & Frontend Gating"]
-    PhaseE --> PhaseF["Phase F: Stripe Checkout & Final Hardening"]
+    PhaseC --> PhaseE["Phase E: Customer Dashboard & Frontend Gating"]
+    PhaseE --> PhaseD["Phase D: Individual Lead-Level Stage 2 Settlement"]
+    PhaseD --> PhaseF["Phase F: Stripe Checkout & Final Hardening"]
 ```
 
 ### Phase A: Billing APIs, CreditPack Functionality & Overdraft Refactor (Completed)
@@ -222,19 +222,20 @@ flowchart TD
 - **Acceptance Criteria:**
   - In a batch of 10 leads where 8 succeed and 2 fail: 40 credits are permanently deducted, 10 credits are returned to available balance, and zero duplicate charges occur on retries.
 
-### Phase E: Dashboard Billing Experience & Frontend Integration
+### Phase E: Dashboard Billing Experience & Frontend Integration (Completed)
 - **Goals:**
-  - Build workspace Billing UI: Credit Balance card, reserved credits indicator, Credit Packs catalog, and Ledger history table.
-  - Implement pre-flight validation modal dialogs on Campaign Launch and Brief Generation.
-- **Files to Modify/Create:**
-  - `apps/web/src/features/billing/components/CreditBalanceCard.tsx`
-  - `apps/web/src/features/billing/components/CreditPackList.tsx`
-  - `apps/web/src/features/billing/components/LedgerHistoryTable.tsx`
-  - `apps/web/src/features/campaigns/components/CampaignEstimateModal.tsx`
-  - `apps/web/src/features/leads/components/BriefGenerationGateModal.tsx`
-- **Acceptance Criteria:**
-  - Users can view real-time balance and usage history.
-  - Campaign and AI brief triggers prevent submission when credits are insufficient, displaying shortfall and purchase CTAs.
+  - Build workspace Billing UI: Credit Balance card, reserved credits indicator, monthly Maps quota gauge, Credit Packs catalog, and paginated Ledger history table.
+  - Add real-time header credit balance indicator and `/billing` workspace route.
+  - Implement pre-flight validation modal dialogs on Stage 1 Campaign Launch and Stage 2 Brief Generation (single & bulk), plus live `@rove/billing-shared` credit estimates in `NewRunWizard`.
+- **Files Modified/Created:**
+  - `apps/dashboard/src/features/billing/` (`domain/billing.ts`, `infrastructure/billingApi.ts`, `application/useBilling.ts`, `presentation/BillingPage.tsx`, `CreditBalanceCard.tsx`, `CreditPackList.tsx`, `LedgerHistoryTable.tsx`, `PreflightConfirmModal.tsx`)
+  - `apps/dashboard/src/app/App.tsx`
+  - `apps/dashboard/src/layout/DashboardLayout.tsx`
+  - `apps/dashboard/src/features/campaigns/application/useCampaigns.ts`
+  - `apps/dashboard/src/features/campaigns/presentation/NewRunWizard.tsx`
+  - `apps/dashboard/src/features/campaigns/presentation/CampaignDetailPage.tsx`
+  - `apps/dashboard/src/features/campaigns/presentation/LeadBriefDrawer.tsx`
+  - `docs/phase-e-dashboard-billing-ui.md`
 
 ### Phase F: Stripe Integration & Billing Hardening
 - **Goals:**

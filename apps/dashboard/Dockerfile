@@ -17,6 +17,7 @@ WORKDIR /app
 # Copy monorepo manifests and workspace lockfile
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml turbo.json .npmrc* ./
 COPY packages/config-ts/package.json ./packages/config-ts/
+COPY packages/billing-shared/package.json ./packages/billing-shared/
 COPY packages/ui/package.json ./packages/ui/
 COPY apps/dashboard/package.json ./apps/dashboard/
 
@@ -25,6 +26,7 @@ RUN pnpm install --frozen-lockfile --filter @rove/dashboard...
 
 # Copy source code for workspace packages consumed by dashboard
 COPY packages/config-ts ./packages/config-ts
+COPY packages/billing-shared ./packages/billing-shared
 COPY packages/ui ./packages/ui
 COPY apps/dashboard ./apps/dashboard
 

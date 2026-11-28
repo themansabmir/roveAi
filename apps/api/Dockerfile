@@ -22,6 +22,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Copy root monorepo manifests and workspace lockfile
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml turbo.json .npmrc* ./
 COPY packages/config-ts/package.json ./packages/config-ts/
+COPY packages/billing-shared/package.json ./packages/billing-shared/
 COPY apps/api/package.json ./apps/api/
 
 # Install workspace dependencies needed by @rove/api
@@ -29,6 +30,7 @@ RUN pnpm install --frozen-lockfile --filter @rove/api...
 
 # Copy workspace source files needed for API build
 COPY packages/config-ts ./packages/config-ts
+COPY packages/billing-shared ./packages/billing-shared
 COPY apps/api ./apps/api
 
 # Generate Prisma Client (dummy DIRECT_URL satisfies prisma.config.ts validation during build)
@@ -62,6 +64,7 @@ RUN mkdir -p /app/apps/api/.data/objects && chown -R node:node /app
 COPY --chown=node:node --from=builder /app/node_modules /app/node_modules
 COPY --chown=node:node --from=builder /app/package.json /app/package.json
 COPY --chown=node:node --from=builder /app/packages/config-ts /app/packages/config-ts
+COPY --chown=node:node --from=builder /app/packages/billing-shared /app/packages/billing-shared
 COPY --chown=node:node --from=builder /app/apps/api/node_modules /app/apps/api/node_modules
 COPY --chown=node:node --from=builder /app/apps/api/package.json /app/apps/api/package.json
 COPY --chown=node:node --from=builder /app/apps/api/prisma /app/apps/api/prisma

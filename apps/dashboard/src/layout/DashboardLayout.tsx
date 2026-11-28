@@ -1,7 +1,8 @@
 import { useState } from "react"
-import { NavLink, Outlet } from "react-router-dom"
-import { ChevronDown, LayoutDashboard, LogOut, Shield, Users } from "lucide-react"
+import { Link, NavLink, Outlet } from "react-router-dom"
+import { ChevronDown, Coins, CreditCard, LayoutDashboard, LogOut, Shield, Users } from "lucide-react"
 import { useAuth } from "@/features/auth/application/useAuth"
+import { useBillingBalance } from "@/features/billing/application/useBilling"
 import { cn } from "@rove/ui/lib/cn"
 import { Button } from "@rove/ui/components/button"
 import {
@@ -25,6 +26,7 @@ interface NavItem {
 
 const NAV_ITEMS: NavItem[] = [
   { to: "/", label: "Dashboard", icon: LayoutDashboard, end: true },
+  { to: "/billing", label: "Billing", icon: CreditCard },
   { to: "/team", label: "Team", icon: Users },
   { to: "/admin", label: "Platform admin", icon: Shield, superAdmin: true },
 ]
@@ -32,6 +34,8 @@ const NAV_ITEMS: NavItem[] = [
 export function DashboardLayout() {
   const { me, signOut } = useAuth()
   const [signingOut, setSigningOut] = useState(false)
+  const organizationId = me?.organization?.id ?? ""
+  const balanceQuery = useBillingBalance(organizationId)
   const isPlatformStaff = Boolean(me?.user.isSuperAdmin || me?.user.platformRole)
   const agencyName = me?.organization?.name ?? (isPlatformStaff ? "Platform Console" : "Workspace")
   const email = me?.user.email ?? ""
@@ -68,7 +72,30 @@ export function DashboardLayout() {
       <div className="flex min-w-0 flex-1 flex-col">
         <header className="flex h-14 items-center justify-between border-b px-6">
           <span className="text-sm font-medium text-muted-foreground">{agencyName}</span>
-          <div className="flex items-center gap-1">
+          <div className="flex items-center gap-2">
+            {organizationId ? (
+              <Link
+                to="/billing"
+                title="View billing & credit ledger"
+                className="inline-flex items-center gap-1.5 rounded-full border bg-muted/50 px-3 py-1 text-xs font-medium text-foreground transition-colors hover:bg-muted"
+              >
+                <Coins className="size-3.5 text-primary" />
+                {balanceQuery.isPending ? (
+                  <span className="text-muted-foreground">Credits…</span>
+                ) : balanceQuery.data ? (
+                  <span className="tabular-nums">
+                    {balanceQuery.data.balance.toLocaleString()} credits
+                    {balanceQuery.data.reserved > 0 ? (
+                      <span className="ml-1 text-muted-foreground">
+                        ({balanceQuery.data.reserved.toLocaleString()} reserved)
+                      </span>
+                    ) : null}
+                  </span>
+                ) : (
+                  <span className="text-muted-foreground">Billing</span>
+                )}
+              </Link>
+            ) : null}
             <ThemeToggle />
             <DropdownMenu>
               <DropdownMenuTrigger asChild>

@@ -38,6 +38,10 @@ import {
 } from "@/features/campaigns/presentation/ProspectFilters"
 import { ProspectTable } from "@/features/campaigns/presentation/ProspectTable"
 import { BulkActionBar } from "@/features/campaigns/presentation/BulkActionBar"
+import {
+  PreflightConfirmModal,
+  type PreflightModalTarget,
+} from "@/features/billing/presentation/PreflightConfirmModal"
 
 export function CampaignDetailPage() {
   const { campaignId } = useParams()
@@ -64,21 +68,10 @@ export function CampaignDetailPage() {
 
   // Selection state for bulk operations
   const [selectedLeadIds, setSelectedLeadIds] = useState<Set<string>>(new Set())
-
-  if (isLoading) {
-    return <Skeleton className="h-48 w-full" />
-  }
-
-  if (!organizationId || !campaignId) {
-    return <p className="text-sm text-muted-foreground">Choose a workspace first.</p>
-  }
+  const [preflightTarget, setPreflightTarget] = useState<PreflightModalTarget | null>(null)
 
   const data = campaign.data
-  const pending = run.isPending || cancel.isPending
-  const actionError = run.error ?? cancel.error
-  const active = data ? isActiveRun(data.status) : false
-  const hasLeads = Boolean(data && data.leads.length > 0)
-  const allLeads = data?.leads ?? []
+  const allLeads = useMemo(() => data?.leads ?? [], [data?.leads])
 
   // Counts for filter tabs
   const counts = useMemo(() => {
@@ -133,6 +126,19 @@ export function CampaignDetailPage() {
       return true
     })
   }, [allLeads, filterState])
+
+  if (isLoading) {
+    return <Skeleton className="h-48 w-full" />
+  }
+
+  if (!organizationId || !campaignId) {
+    return <p className="text-sm text-muted-foreground">Choose a workspace first.</p>
+  }
+
+  const pending = run.isPending || cancel.isPending
+  const actionError = run.error ?? cancel.error
+  const active = data ? isActiveRun(data.status) : false
+  const hasLeads = Boolean(data && data.leads.length > 0)
 
   // Bulk actions handlers
   const toggleSelect = (leadId: string) => {
@@ -198,10 +204,23 @@ export function CampaignDetailPage() {
     downloadCsvMutation.mutate({ leadIds: Array.from(selectedLeadIds), reportType })
   }
 
-  const handleBulkGenerateBriefs = async () => {
-    if (selectedLeadIds.size === 0) return
-    await generateBulkBriefsMutation.mutateAsync(Array.from(selectedLeadIds))
-    setSelectedLeadIds(new Set())
+  const handleBulkGenerateBriefs = () => {
+    if (selectedLeadIds.size === 0 || !campaignId) return
+    setPreflightTarget({
+      mode: "stage2",
+      campaignId,
+      leadIds: Array.from(selectedLeadIds),
+    })
+  }
+
+  const handleConfirmPreflight = async () => {
+    if (!preflightTarget) return
+    if (preflightTarget.mode === "stage1") {
+      await run.mutateAsync()
+    } else {
+      await generateBulkBriefsMutation.mutateAsync(preflightTarget.leadIds)
+      setSelectedLeadIds(new Set())
+    }
   }
 
   // Single lead actions
@@ -305,12 +324,34 @@ export function CampaignDetailPage() {
                 </DropdownMenu>
               )}
               {data.status === "PAUSED" ? (
-                <Button size="sm" disabled={pending} onClick={() => void run.mutate()}>
+                <Button
+                  size="sm"
+                  disabled={pending}
+                  onClick={() =>
+                    setPreflightTarget({
+                      mode: "stage1",
+                      campaignId,
+                      campaignName: data.niche,
+                      maxLeads: data.maxLeads,
+                    })
+                  }
+                >
                   {run.isPending ? "Retrying…" : "Retry"}
                 </Button>
               ) : null}
               {!active && data.status !== "PAUSED" ? (
-                <Button size="sm" disabled={pending} onClick={() => void run.mutate()}>
+                <Button
+                  size="sm"
+                  disabled={pending}
+                  onClick={() =>
+                    setPreflightTarget({
+                      mode: "stage1",
+                      campaignId,
+                      campaignName: data.niche,
+                      maxLeads: data.maxLeads,
+                    })
+                  }
+                >
                   {run.isPending ? "Starting…" : hasLeads ? "Run again" : "Run"}
                 </Button>
               ) : null}
@@ -399,6 +440,17 @@ export function CampaignDetailPage() {
 
           {/* Handoff Panel */}
           {hasLeads ? <HandoffPanel /> : null}
+
+          <PreflightConfirmModal
+            organizationId={organizationId}
+            target={preflightTarget}
+            open={preflightTarget !== null}
+            onOpenChange={(open) => {
+              if (!open) setPreflightTarget(null)
+            }}
+            onConfirm={handleConfirmPreflight}
+            isSubmitting={run.isPending || generateBulkBriefsMutation.isPending}
+          />
         </>
       ) : null}
     </div>

@@ -1,8 +1,9 @@
-import { useMemo, useState } from "react"
-import { useNavigate } from "react-router-dom"
+import { useState } from "react"
+import { Link, useNavigate } from "react-router-dom"
 import { useForm } from "react-hook-form"
 import { zodResolver } from "@hookform/resolvers/zod"
 import { z } from "zod"
+import { estimateStage1Cost } from "@rove/billing-shared"
 import { Button } from "@rove/ui/components/button"
 import { Input } from "@rove/ui/components/input"
 import { Label } from "@rove/ui/components/label"
@@ -15,6 +16,7 @@ import {
   SheetTitle,
 } from "@rove/ui/components/sheet"
 import { getErrorMessage } from "@/features/auth/domain/auth-error"
+import { useBillingBalance } from "@/features/billing/application/useBilling"
 import { useCreateCampaign } from "@/features/campaigns/application/useCampaigns"
 import type { WebsiteFilter } from "@/features/campaigns/domain/campaign"
 
@@ -50,6 +52,7 @@ export function NewRunWizard({
 }) {
   const navigate = useNavigate()
   const create = useCreateCampaign(organizationId)
+  const balanceQuery = useBillingBalance(organizationId)
   const [showAdvanced, setShowAdvanced] = useState(false)
   const [formError, setFormError] = useState<string | null>(null)
 
@@ -70,11 +73,11 @@ export function NewRunWizard({
   })
 
   const maxLeads = form.watch("maxLeads") || 0
-  const estimate = useMemo(() => {
-    const pages = Math.round(maxLeads * 1.8)
-    const briefs = Math.round(maxLeads * 0.5)
-    return { businesses: maxLeads, pages, briefs }
-  }, [maxLeads])
+  const safeLeads = Math.max(0, Math.min(100, Number.isFinite(maxLeads) ? maxLeads : 0))
+  const estimate = estimateStage1Cost({ maxLeads: safeLeads })
+  const availableCredits = balanceQuery.data?.balance
+  const creditShortfall =
+    availableCredits != null ? Math.max(0, estimate.totalCredits - availableCredits) : 0
 
   const websiteFilter = form.watch("websiteFilter")
 
@@ -181,15 +184,33 @@ export function NewRunWizard({
           <div className="rounded-lg border bg-muted/40 p-3">
             <div className="flex items-center justify-between">
               <p className="text-sm font-medium">Stage 1 Run Estimate</p>
-              <Badge variant="outline">Discovery & Audit</Badge>
+              <Badge variant="outline">Discovery &amp; Audit</Badge>
             </div>
             <div className="mt-3 grid grid-cols-3 gap-2 text-center">
-              <Estimate value={`~${estimate.businesses}`} label="businesses" />
-              <Estimate value={`~${estimate.pages}`} label="pages crawled" />
-              <Estimate value="On demand" label="AI briefs" />
+              <Estimate value={`${estimate.breakdown.mapsRecords}`} label="businesses max" />
+              <Estimate value={`≤${estimate.breakdown.websitePages}`} label="pages crawled" />
+              <Estimate value={`${estimate.totalCredits} cr`} label="max reserve" />
             </div>
+            {availableCredits != null ? (
+              <div className="mt-2.5 flex items-center justify-between border-t pt-2 text-xs">
+                <span className="text-muted-foreground tabular-nums">
+                  Available balance: <strong className="text-foreground">{availableCredits.toLocaleString()} cr</strong>
+                </span>
+                {creditShortfall > 0 ? (
+                  <Link
+                    to="/billing"
+                    onClick={() => onOpenChange(false)}
+                    className="font-medium text-destructive hover:underline"
+                  >
+                    Short {creditShortfall.toLocaleString()} cr · Top up
+                  </Link>
+                ) : (
+                  <span className="font-medium text-emerald-600 dark:text-emerald-400">Sufficient credits</span>
+                )}
+              </div>
+            ) : null}
             <p className="mt-2 text-xs text-muted-foreground leading-relaxed">
-              Stage 1 (Lead finding & website audit) runs now. Stage 2 (AI opportunity briefs) is decoupled and generated separately on-demand per selected lead.
+              Stage 1 reserves up to {estimate.totalCredits.toLocaleString()} credits on launch and refunds unused credits upon completion. Stage 2 AI briefs are generated separately on demand (5 credits/brief).
             </p>
           </div>
 

@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react"
+import { useState } from "react"
 import { useParams } from "react-router-dom"
 import {
   Check,
@@ -37,6 +37,7 @@ import {
   websiteClassLabel,
 } from "@/features/campaigns/domain/campaign"
 import { ToneBadge } from "@/features/campaigns/presentation/ToneBadge"
+import { PreflightConfirmModal } from "@/features/billing/presentation/PreflightConfirmModal"
 
 export function LeadBriefDrawer({
   lead,
@@ -55,31 +56,23 @@ export function LeadBriefDrawer({
 
   const [copiedEmail, setCopiedEmail] = useState(false)
   const [copiedScript, setCopiedScript] = useState(false)
-  const [notesText, setNotesText] = useState("")
-  const [notesSaved, setNotesSaved] = useState(false)
-  const [isGeneratingBrief, setIsGeneratingBrief] = useState(false)
+  const [notesDraft, setNotesDraft] = useState<{ leadId: string; text: string } | null>(null)
+  const [notesSavedLeadId, setNotesSavedLeadId] = useState<string | null>(null)
+  const [preflightOpen, setPreflightOpen] = useState(false)
 
-  const handleGenerateBrief = async () => {
+  const notesText = lead && notesDraft?.leadId === lead.id ? notesDraft.text : (lead?.notes ?? "")
+  const notesSaved = Boolean(lead && notesSavedLeadId === lead.id)
+
+  const handleConfirmGenerateBrief = async () => {
     if (!lead) return
-    setIsGeneratingBrief(true)
-    try {
-      await generateBriefMutation.mutateAsync({ leadId: lead.id })
-    } finally {
-      setIsGeneratingBrief(false)
-    }
+    await generateBriefMutation.mutateAsync({ leadId: lead.id })
   }
-
-  useEffect(() => {
-    if (lead) {
-      setNotesText(lead.notes ?? "")
-      setNotesSaved(false)
-    }
-  }, [lead?.id, lead?.notes])
 
   const score = lead ? (lead.opportunityScore ?? heuristicScore(lead)) : null
   const perfAudit = lead?.audits?.find((a) => a.module === "PERFORMANCE")
-  const perfMetrics = (perfAudit?.metrics as Record<string, any>) ?? null
-  const lcpSec = perfMetrics?.lcp_ms ? (perfMetrics.lcp_ms / 1000).toFixed(1) : null
+  const perfMetrics = (perfAudit?.metrics as Record<string, unknown>) ?? null
+  const lcpMs = typeof perfMetrics?.lcp_ms === "number" ? perfMetrics.lcp_ms : null
+  const lcpSec = lcpMs ? (lcpMs / 1000).toFixed(1) : null
   const clsVal = perfMetrics?.cls != null ? Number(perfMetrics.cls).toFixed(2) : null
   const techStack = (lead?.brief?.content?.metricsSummary?.techStack as string[]) ?? []
 
@@ -291,12 +284,12 @@ export function LeadBriefDrawer({
                       </p>
                       <div className="flex items-center gap-3 pt-1">
                         <Button
-                          onClick={handleGenerateBrief}
-                          disabled={isGeneratingBrief || generateBriefMutation.isPending}
+                          onClick={() => setPreflightOpen(true)}
+                          disabled={generateBriefMutation.isPending}
                           className="gap-2 font-medium"
                         >
                           <Sparkles className="size-4" />
-                          {isGeneratingBrief || generateBriefMutation.isPending ? "Queuing Brief..." : "Generate AI Brief"}
+                          {generateBriefMutation.isPending ? "Queuing Brief..." : "Generate AI Brief"}
                         </Button>
                       </div>
                     </CardContent>
@@ -517,8 +510,8 @@ export function LeadBriefDrawer({
                     <textarea
                       value={notesText}
                       onChange={(e) => {
-                        setNotesText(e.target.value)
-                        setNotesSaved(false)
+                        setNotesDraft({ leadId: lead.id, text: e.target.value })
+                        setNotesSavedLeadId(null)
                       }}
                       placeholder="Add personal sales notes, callback times, decision-maker names..."
                       rows={5}
@@ -557,8 +550,8 @@ export function LeadBriefDrawer({
                             },
                             {
                               onSuccess: () => {
-                                setNotesSaved(true)
-                                setTimeout(() => setNotesSaved(false), 2500)
+                                setNotesSavedLeadId(lead.id)
+                                setTimeout(() => setNotesSavedLeadId(null), 2500)
                               },
                             }
                           )
@@ -605,6 +598,21 @@ export function LeadBriefDrawer({
                 Approve &amp; Hand Off
               </Button>
             </div>
+
+            {organizationId && campaignId ? (
+              <PreflightConfirmModal
+                organizationId={organizationId}
+                target={{
+                  mode: "stage2",
+                  campaignId,
+                  leadIds: [lead.id],
+                }}
+                open={preflightOpen}
+                onOpenChange={setPreflightOpen}
+                onConfirm={handleConfirmGenerateBrief}
+                isSubmitting={generateBriefMutation.isPending}
+              />
+            ) : null}
           </>
         ) : null}
       </SheetContent>

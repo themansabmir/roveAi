@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import type { CreateCampaignInput } from "@/features/campaigns/domain/campaign"
 import { isActiveRun } from "@/features/campaigns/domain/campaign"
+import { billingBalanceKey, billingLedgerKey } from "@/features/billing/application/useBilling"
 import {
   bulkUpdateLeads,
   cancelCampaign,
@@ -63,7 +64,11 @@ export function useRunCampaign(organizationId: string, campaignId: string) {
     mutationFn: () => runCampaign(organizationId, campaignId),
     onSuccess: async (campaign) => {
       queryClient.setQueryData(detailKey(organizationId, campaignId), campaign)
-      await queryClient.invalidateQueries({ queryKey: listKey(organizationId) })
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: listKey(organizationId) }),
+        queryClient.invalidateQueries({ queryKey: billingBalanceKey(organizationId) }),
+        queryClient.invalidateQueries({ queryKey: billingLedgerKey(organizationId) }),
+      ])
     },
   })
 }
@@ -74,7 +79,11 @@ export function useCancelCampaign(organizationId: string, campaignId: string) {
     mutationFn: () => cancelCampaign(organizationId, campaignId),
     onSuccess: async (campaign) => {
       queryClient.setQueryData(detailKey(organizationId, campaignId), campaign)
-      await queryClient.invalidateQueries({ queryKey: listKey(organizationId) })
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: listKey(organizationId) }),
+        queryClient.invalidateQueries({ queryKey: billingBalanceKey(organizationId) }),
+        queryClient.invalidateQueries({ queryKey: billingLedgerKey(organizationId) }),
+      ])
     },
   })
 }
@@ -149,7 +158,11 @@ export function useGenerateLeadBrief(organizationId: string, campaignId: string)
     mutationFn: ({ leadId }: { leadId: string }) =>
       generateLeadBrief(organizationId, campaignId, leadId),
     onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: detailKey(organizationId, campaignId) })
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: detailKey(organizationId, campaignId) }),
+        queryClient.invalidateQueries({ queryKey: billingBalanceKey(organizationId) }),
+        queryClient.invalidateQueries({ queryKey: billingLedgerKey(organizationId) }),
+      ])
     },
   })
 }
@@ -159,7 +172,11 @@ export function useGenerateBulkBriefs(organizationId: string, campaignId: string
   return useMutation({
     mutationFn: (leadIds: string[]) => generateBulkBriefs(organizationId, campaignId, leadIds),
     onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: detailKey(organizationId, campaignId) })
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: detailKey(organizationId, campaignId) }),
+        queryClient.invalidateQueries({ queryKey: billingBalanceKey(organizationId) }),
+        queryClient.invalidateQueries({ queryKey: billingLedgerKey(organizationId) }),
+      ])
     },
   })
 }
