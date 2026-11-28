@@ -1,5 +1,5 @@
 import { WebsiteFilter } from "@prisma/client";
-import { BadRequestError, NotFoundError } from "@core/errors";
+import { BadRequestError, InternalServerError, NotFoundError } from "@core/errors";
 import { loadConfig } from "@core/config";
 import { IQueueService } from "@plugins/queue/queue.types";
 import { hostOf } from "./normalize";
@@ -8,6 +8,7 @@ import { CreateCampaignInput } from "./campaign.schemas";
 import { JobDispatcher } from "@features/jobs/job-dispatcher";
 import { CreditRepository } from "@features/billing/credit.repository";
 import { CreditService } from "@features/billing/credit.service";
+import { estimateStage1Cost } from "@features/billing/credit.types";
 
 export class CampaignService {
   private readonly dispatcher: JobDispatcher;
@@ -93,26 +94,43 @@ export class CampaignService {
       throw new BadRequestError("This run would exceed the monthly Maps record ceiling.");
     }
 
-    // 4. Calculate Stage 1 estimated reservation: maxLeads * (1 [Maps] + maxPages [Crawl] + 2 [PSI])
+    // 4. Calculate Stage 1 estimated reservation using shared estimation logic
     const config = loadConfig();
-    const effectiveMaxPages = config.CRAWL_MAX_PAGES;
-    const estimatedCredits = existing.maxLeads * (1 + effectiveMaxPages + 2);
+    const { totalCredits: estimatedCredits } = estimateStage1Cost({
+      maxLeads: existing.maxLeads,
+      maxPages: config.CRAWL_MAX_PAGES,
+    });
 
-    // 5. Create Job and reserve credits atomically
+    // 5. Create Job and reserve credits atomically in a single transaction
     let job: { id: string; status: string; attemptCount: number };
     try {
-      job = await this.repository.createJob(campaignId, organizationId);
-      console.log(`[CampaignService.run] 📋 Created Job row (id: ${job.id}, kind: DISCOVER, status: PENDING)`);
+      job = await this.repository.prisma.$transaction(
+        async (tx) => {
+          // Wallet-first locking order
+          const account = await this.creditRepo.getAccountForUpdate(tx, organizationId);
+          if (!account) {
+            throw new InternalServerError(
+              `Credit account not found for organization ${organizationId}. This indicates a workspace initialization error.`
+            );
+          }
 
-      await this.creditService.reserve({
-        organizationId,
-        idempotencyKey: `res:s1:${organizationId}:${campaignId}:run:${job.id}`,
-        estimatedCredits,
-        campaignId,
-        runId: job.id,
-        jobId: job.id,
-      });
-      console.log(`[CampaignService.run] 💳 Reserved ${estimatedCredits} credits for run ${job.id}`);
+          const createdJob = await this.repository.createJob(campaignId, organizationId, tx);
+          console.log(`[CampaignService.run] 📋 Created Job row (id: ${createdJob.id}, kind: DISCOVER, status: PENDING)`);
+
+          await this.creditService.reserveInTx(tx, account, {
+            organizationId,
+            idempotencyKey: `res:s1:${organizationId}:${campaignId}:run:${createdJob.id}`,
+            estimatedCredits,
+            campaignId,
+            runId: createdJob.id,
+            jobId: createdJob.id,
+          });
+          console.log(`[CampaignService.run] 💳 Reserved ${estimatedCredits} credits for run ${createdJob.id}`);
+
+          return createdJob;
+        },
+        { maxWait: 10000, timeout: 15000 }
+      );
     } catch (err) {
       console.error(`[CampaignService.run] ❌ Reservation failed, reverting campaign status:`, err);
       await this.repository.setCampaignStatus(campaignId, existing.status);

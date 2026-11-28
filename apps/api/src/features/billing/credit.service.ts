@@ -20,10 +20,16 @@ import {
   ReserveCreditInput,
   Stage1SettlementResult,
   Stage2SettlementResult,
+  Stage1EstimationView,
+  Stage2EstimationView,
+  estimateStage1Cost,
+  estimateStage2Cost,
+  computePreflightStatus,
   validateNonNegativeInteger,
   validatePositiveInteger,
 } from "./credit.types";
 import { DISPATCH_LEASE_MS } from "@features/jobs/job-dispatcher";
+import { loadConfig } from "@core/config";
 
 export class CreditService {
   constructor(private readonly repository: CreditRepository) {}
@@ -65,18 +71,168 @@ export class CreditService {
   }
 
   // ---------------------------------------------------------------------------
+  // Pre-flight Estimation APIs (Phase B)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Estimates Stage 1 (Discovery + Audit) credit cost and checks wallet sufficiency.
+   */
+  async estimateStage1(
+    organizationId: string,
+    input: { maxLeads: number }
+  ): Promise<Stage1EstimationView> {
+    validatePositiveInteger(input.maxLeads, "maxLeads");
+
+    const account = await this.repository.getAccount(organizationId);
+    if (!account) {
+      throw new InternalServerError(
+        `Credit account not found for organization ${organizationId}. This indicates a workspace initialization error.`
+      );
+    }
+
+    const uncoveredCredits = await this.repository.sumUncoveredReconciliation(
+      this.repository.prisma,
+      organizationId
+    );
+
+    const config = loadConfig();
+    const estimation = estimateStage1Cost({
+      maxLeads: input.maxLeads,
+      maxPages: config.CRAWL_MAX_PAGES,
+    });
+
+    const preflight = computePreflightStatus({
+      estimatedCredits: estimation.totalCredits,
+      availableCredits: account.balance,
+      uncoveredCredits,
+    });
+
+    return { estimation, preflight };
+  }
+
+  /**
+   * Estimates Stage 2 (AI Brief Generation) credit cost for eligible leads
+   * and checks wallet sufficiency.
+   */
+  async estimateStage2(
+    organizationId: string,
+    input: { campaignId: string; leadIds: string[]; force?: boolean }
+  ): Promise<Stage2EstimationView> {
+    const account = await this.repository.getAccount(organizationId);
+    if (!account) {
+      throw new InternalServerError(
+        `Credit account not found for organization ${organizationId}. This indicates a workspace initialization error.`
+      );
+    }
+
+    const [eligibleLeadCount, uncoveredCredits] = await Promise.all([
+      this.repository.countEligibleLeadsForBriefs(
+        organizationId,
+        input.campaignId,
+        input.leadIds,
+        input.force ?? false
+      ),
+      this.repository.sumUncoveredReconciliation(
+        this.repository.prisma,
+        organizationId
+      ),
+    ]);
+
+    const estimation = estimateStage2Cost({ eligibleLeadCount });
+    const preflight = computePreflightStatus({
+      estimatedCredits: estimation.totalCredits,
+      availableCredits: account.balance,
+      uncoveredCredits,
+    });
+
+    return { estimation, preflight };
+  }
+
+  // ---------------------------------------------------------------------------
   // Core Credit Operations
   // ---------------------------------------------------------------------------
+
+  /**
+   * Reserves credits inside an EXISTING Prisma transaction.
+   *
+   * Callers must have already locked the wallet row via
+   * `repository.getAccountForUpdate(tx, orgId)` before invoking this.
+   * This enables atomic "reserve + create job" flows where both
+   * the reservation and the job live inside the same transaction.
+   *
+   * Ordering (caller supplies the locked account):
+   * 1. Idempotency check
+   * 2. Reconciliation check
+   * 3. Balance check
+   * 4. Mutate (debit balance, increment reserved, create reservation, append ledger)
+   */
+  async reserveInTx(
+    tx: Prisma.TransactionClient,
+    account: CreditAccountView,
+    input: ReserveCreditInput
+  ): Promise<CreditReservationView> {
+    validatePositiveInteger(input.estimatedCredits, "estimatedCredits");
+
+    // 1. Idempotency check under lock
+    const existing = await this.repository.findReservationByKey(input.idempotencyKey, tx);
+    if (existing) {
+      if (existing.status === "OPEN" || existing.status === "CAPTURED") {
+        return existing;
+      }
+      throw new ConflictError(
+        `Reservation "${input.idempotencyKey}" is already ${existing.status.toLowerCase()} and cannot be reused.`
+      );
+    }
+
+    // 2. Reconciliation check
+    const totalUncovered = await this.repository.sumUncoveredReconciliation(tx, input.organizationId);
+    if (totalUncovered > 0) {
+      throw new PaymentRequiredError(
+        `Cannot reserve credits: ${totalUncovered} uncovered credits from previous operations require reconciliation. Please purchase credits to resolve.`,
+        { required: totalUncovered, available: account.balance, shortfall: totalUncovered }
+      );
+    }
+
+    // 3. Balance check
+    if (account.balance < input.estimatedCredits) {
+      throw new PaymentRequiredError(
+        `Insufficient credit balance. Required: ${input.estimatedCredits}, Available: ${account.balance}.`,
+        {
+          required: input.estimatedCredits,
+          available: account.balance,
+          shortfall: input.estimatedCredits - account.balance,
+        }
+      );
+    }
+
+    // 4. Mutate
+    const newBalance = account.balance - input.estimatedCredits;
+    const newReserved = account.reserved + input.estimatedCredits;
+
+    await this.repository.updateAccount(tx, input.organizationId, {
+      balance: newBalance,
+      reserved: newReserved,
+    });
+
+    const reservation = await this.repository.createReservation(tx, input);
+
+    await this.repository.appendLedger(tx, {
+      organizationId: input.organizationId,
+      kind: "RESERVE",
+      amount: 0,
+      balanceAfter: newBalance,
+      reason: `Reserved ${input.estimatedCredits} credits for run/batch ${input.runId ?? input.batchId ?? input.idempotencyKey}`,
+      reservationId: reservation.id,
+    });
+
+    return reservation;
+  }
 
   /**
    * Reserves credits for an upcoming asynchronous operation.
    * Atomic, row-locked, and idempotent by idempotencyKey.
    *
-   * Ordering under the wallet lock:
-   * 1. Idempotency check (return existing OPEN/CAPTURED without re-reserving)
-   * 2. Reconciliation check (block new reserves if unresolved NEEDS_RECONCILIATION)
-   * 3. Balance check (reject if insufficient)
-   * 4. Mutate (debit balance, increment reserved, create reservation, append ledger)
+   * Wraps `reserveInTx` in its own transaction with wallet-first locking.
    */
   async reserve(input: ReserveCreditInput): Promise<CreditReservationView> {
     validatePositiveInteger(input.estimatedCredits, "estimatedCredits");
@@ -95,7 +251,7 @@ export class CreditService {
     try {
       return await this.repository.prisma.$transaction(
         async (tx) => {
-          // 1. Lock the organization wallet row FIRST (wallet-first locking order)
+          // Lock the organization wallet row FIRST (wallet-first locking order)
           const account = await this.repository.getAccountForUpdate(tx, input.organizationId);
           if (!account) {
             throw new InternalServerError(
@@ -103,61 +259,9 @@ export class CreditService {
             );
           }
 
-          // 2. Idempotency check under lock in case of concurrent execution
-          const existingInTx = await this.repository.findReservationByKey(input.idempotencyKey, tx);
-          if (existingInTx) {
-            if (existingInTx.status === "OPEN" || existingInTx.status === "CAPTURED") {
-              return existingInTx;
-            }
-            throw new ConflictError(
-              `Reservation "${input.idempotencyKey}" is already ${existingInTx.status.toLowerCase()} and cannot be reused.`
-            );
-          }
-
-          // 3. Reconciliation check: block new reserves if outstanding uncovered credits
-          const totalUncovered = await this.repository.sumUncoveredReconciliation(tx, input.organizationId);
-          if (totalUncovered > 0) {
-            throw new PaymentRequiredError(
-              `Cannot reserve credits: ${totalUncovered} uncovered credits from previous operations require reconciliation. Please purchase credits to resolve.`,
-              { required: totalUncovered, available: account.balance, shortfall: totalUncovered }
-            );
-          }
-
-          // 4. Balance check
-          if (account.balance < input.estimatedCredits) {
-            throw new PaymentRequiredError(
-              `Insufficient credit balance. Required: ${input.estimatedCredits}, Available: ${account.balance}.`,
-              {
-                required: input.estimatedCredits,
-                available: account.balance,
-                shortfall: input.estimatedCredits - account.balance,
-              }
-            );
-          }
-
-          // 5. Mutate
-          const newBalance = account.balance - input.estimatedCredits;
-          const newReserved = account.reserved + input.estimatedCredits;
-
-          await this.repository.updateAccount(tx, input.organizationId, {
-            balance: newBalance,
-            reserved: newReserved,
-          });
-
-          const reservation = await this.repository.createReservation(tx, input);
-
-          await this.repository.appendLedger(tx, {
-            organizationId: input.organizationId,
-            kind: "RESERVE",
-            amount: 0,
-            balanceAfter: newBalance,
-            reason: `Reserved ${input.estimatedCredits} credits for run/batch ${input.runId ?? input.batchId ?? input.idempotencyKey}`,
-            reservationId: reservation.id,
-          });
-
-          return reservation;
+          return this.reserveInTx(tx, account, input);
         },
-        { timeout: 10000 }
+        { maxWait: 10000, timeout: 15000 }
       );
     } catch (err) {
       // Gracefully handle P2002 unique constraint race if two concurrent requests raced

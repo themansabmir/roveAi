@@ -1,12 +1,12 @@
 import { randomBytes } from "crypto";
-import { ForbiddenError, NotFoundError, ConflictError } from "@core/errors";
+import { ForbiddenError, InternalServerError, NotFoundError, ConflictError } from "@core/errors";
 import { ProspectStatus } from "@prisma/client";
 import { CampaignRepository, LeadSummaryRow, LeadView, LeadsSummaryResult, TagView } from "./campaign.repository";
 import { BulkLeadsInput, LeadsQuery, UpdateLeadInput } from "./lead.schemas";
 import { JobDispatcher } from "@features/jobs/job-dispatcher";
 import { CreditRepository } from "@features/billing/credit.repository";
 import { CreditService } from "@features/billing/credit.service";
-import { CREDIT_RATES } from "@features/billing/credit.types";
+import { estimateStage2Cost } from "@features/billing/credit.types";
 
 // ---------------------------------------------------------------------------
 // CSV injection sanitization: prefix dangerous chars with a tab
@@ -219,83 +219,115 @@ export class LeadService {
   ): Promise<{ dispatched: number; skipped: number; batchId: string }> {
     const prisma = this.repository.prisma;
 
-    // 1. Resolve batch identity: retry of in-flight batch vs genuinely new batch
-    let batchId = clientBatchId;
-    if (!batchId) {
-      // Check if any of these leads currently have an ACTIVE in-flight brief batch
-      const activeJob = await prisma.job.findFirst({
-        where: {
+    const { dispatched, skipped, batchId, jobsToDispatch } = await prisma.$transaction(
+      async (tx) => {
+        // 1. Wallet-first locking order — serializes concurrent brief-generation requests for this org
+        const account = await this.creditRepo.getAccountForUpdate(tx, organizationId);
+        if (!account) {
+          throw new InternalServerError(
+            `Credit account not found for organization ${organizationId}. This indicates a workspace initialization error.`
+          );
+        }
+
+        // 2. Resolve batch identity: retry of in-flight batch vs genuinely new batch
+        let resolvedBatchId = clientBatchId;
+        if (!resolvedBatchId) {
+          const activeJob = await tx.job.findFirst({
+            where: {
+              campaignId,
+              leadId: { in: leadIds },
+              kind: "INTERPRET",
+              status: { in: ["PENDING", "PROCESSING"] },
+              batchId: { not: null },
+            },
+            select: { batchId: true },
+          });
+
+          if (activeJob?.batchId) {
+            resolvedBatchId = activeJob.batchId;
+          } else {
+            resolvedBatchId = `batch_${randomBytes(8).toString("hex")}`;
+          }
+        }
+
+        // 3. Find eligible leads inside the locked transaction
+        const eligible = await this.repository.findLeadsForBriefGeneration(
+          organizationId,
           campaignId,
-          leadId: { in: leadIds },
-          kind: "INTERPRET",
-          status: { in: ["PENDING", "PROCESSING"] },
-          batchId: { not: null },
-        },
-        select: { batchId: true },
-      });
+          leadIds,
+          force,
+          tx
+        );
 
-      if (activeJob?.batchId) {
-        batchId = activeJob.batchId;
-      } else {
-        // New intentional request receives a fresh batch ID
-        batchId = `batch_${randomBytes(8).toString("hex")}`;
-      }
-    }
+        const skippedCount = leadIds.length - eligible.length;
+        if (eligible.length === 0) {
+          return {
+            dispatched: 0,
+            skipped: skippedCount,
+            batchId: resolvedBatchId,
+            jobsToDispatch: [] as string[],
+          };
+        }
 
-    const eligible = await this.repository.findLeadsForBriefGeneration(
-      organizationId,
-      campaignId,
-      leadIds,
-      force
+        // 4. Reserve credits atomically using shared estimation logic
+        const idempotencyKey = `res:s2:${organizationId}:${campaignId}:batch:${resolvedBatchId}`;
+        const { totalCredits: estimatedCredits } = estimateStage2Cost({
+          eligibleLeadCount: eligible.length,
+        });
+
+        await this.creditService.reserveInTx(tx, account, {
+          organizationId,
+          campaignId,
+          batchId: resolvedBatchId,
+          idempotencyKey,
+          estimatedCredits,
+        });
+
+        // 5. Create INTERPRET jobs & mark aiStatus = PENDING atomically
+        const dispatchQueue: string[] = [];
+        let dispatchedCount = 0;
+
+        for (const lead of eligible) {
+          let job = await tx.job.findFirst({
+            where: { leadId: lead.id, campaignId, kind: "INTERPRET", batchId: resolvedBatchId },
+            orderBy: { createdAt: "desc" },
+          });
+          if (!job) {
+            job = await tx.job.create({
+              data: {
+                campaignId,
+                organizationId,
+                leadId: lead.id,
+                batchId: resolvedBatchId,
+                kind: "INTERPRET",
+                status: "PENDING",
+              },
+            });
+          }
+          if (!job.dispatchedAt && job.status !== "COMPLETED" && job.status !== "CANCELLED") {
+            dispatchQueue.push(job.id);
+          }
+          dispatchedCount++;
+        }
+
+        await tx.campaignLead.updateMany({
+          where: { id: { in: eligible.map((l) => l.id) } },
+          data: { aiStatus: "PENDING" },
+        });
+
+        return {
+          dispatched: dispatchedCount,
+          skipped: skippedCount,
+          batchId: resolvedBatchId,
+          jobsToDispatch: dispatchQueue,
+        };
+      },
+      { maxWait: 10000, timeout: 15000 }
     );
 
-    const skipped = leadIds.length - eligible.length;
-    if (eligible.length === 0) {
-      return { dispatched: 0, skipped, batchId };
-    }
-
-    // 2. Reserve credits for the batch (5 credits per eligible brief)
-    const idempotencyKey = `res:s2:${organizationId}:${campaignId}:batch:${batchId}`;
-    const estimatedCredits = eligible.length * CREDIT_RATES.BRIEF;
-
-    await this.creditService.reserve({
-      organizationId,
-      campaignId,
-      batchId,
-      idempotencyKey,
-      estimatedCredits,
-    });
-
-    let dispatched = 0;
-
-    for (const lead of eligible) {
-      let job = await prisma.job.findFirst({
-        where: { leadId: lead.id, campaignId, kind: "INTERPRET", batchId },
-        orderBy: { createdAt: "desc" },
-      });
-      if (!job) {
-        job = await prisma.job.create({
-          data: {
-            campaignId,
-            organizationId,
-            leadId: lead.id,
-            batchId,
-            kind: "INTERPRET",
-            status: "PENDING",
-          },
-        });
-      }
-      if (!job.dispatchedAt && job.status !== "COMPLETED" && job.status !== "CANCELLED") {
-        await dispatcher.dispatchJob(job.id);
-      }
-      dispatched++;
-    }
-
-    if (eligible.length > 0) {
-      await prisma.campaignLead.updateMany({
-        where: { id: { in: eligible.map((l) => l.id) } },
-        data: { aiStatus: "PENDING" },
-      });
+    // 6. Dispatch jobs via outbox AFTER transaction commits
+    for (const jobId of jobsToDispatch) {
+      await dispatcher.dispatchJob(jobId);
     }
 
     return { dispatched, skipped, batchId };

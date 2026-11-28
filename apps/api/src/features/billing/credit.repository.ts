@@ -10,7 +10,7 @@ import {
 export type DbClient = PrismaClient | Prisma.TransactionClient;
 
 export class CreditRepository {
-  constructor(public readonly prisma: PrismaClient) {}
+  constructor(public readonly prisma: PrismaClient) { }
 
   async getAccount(organizationId: string, client: DbClient = this.prisma): Promise<CreditAccountView | null> {
     return client.creditAccount.findUnique({
@@ -269,10 +269,10 @@ export class CreditRepository {
    * Sum of uncovered credits across all NEEDS_RECONCILIATION reservations for an organization.
    */
   async sumUncoveredReconciliation(
-    tx: Prisma.TransactionClient,
+    client: DbClient,
     organizationId: string
   ): Promise<number> {
-    const result = await tx.creditReservation.aggregate({
+    const result = await client.creditReservation.aggregate({
       where: {
         organizationId,
         status: "NEEDS_RECONCILIATION",
@@ -280,6 +280,28 @@ export class CreditRepository {
       _sum: { uncovered: true },
     });
     return result._sum.uncovered ?? 0;
+  }
+
+  /**
+   * Counts leads eligible for Stage 2 brief generation (pre-flight estimation).
+   * Verifies campaign ownership by organizationId.
+   */
+  async countEligibleLeadsForBriefs(
+    organizationId: string,
+    campaignId: string,
+    leadIds: string[],
+    force = false,
+    client: DbClient = this.prisma
+  ): Promise<number> {
+    return client.campaignLead.count({
+      where: {
+        id: { in: leadIds },
+        campaignId,
+        campaign: { organizationId },
+        auditStatus: "COMPLETED",
+        ...(force ? {} : { aiStatus: { not: "COMPLETED" } }),
+      },
+    });
   }
 
   /**

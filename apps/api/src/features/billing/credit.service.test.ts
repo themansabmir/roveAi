@@ -817,5 +817,236 @@ describe.skipIf(!hasRealDb)("Credit Engine & Invariant (Database Integration Tes
 
     await assertLedgerInvariant(orgId);
   });
+
+  // ---------------------------------------------------------------------------
+  // Phase B — Pre-flight Estimation & Atomic Reservation + Job Creation
+  // ---------------------------------------------------------------------------
+
+  it("estimateStage1 and estimateStage2 compute accurate costs and sufficiency", async () => {
+    const orgId = await createTestWallet(50);
+
+    const s1Low = await creditService.estimateStage1(orgId, { maxLeads: 3 });
+    expect(s1Low.estimation.totalCredits).toBe(33); // 3 * (1 + 8 + 2)
+    expect(s1Low.preflight.sufficient).toBe(true);
+    expect(s1Low.preflight.shortfall).toBe(0);
+
+    const s1High = await creditService.estimateStage1(orgId, { maxLeads: 10 });
+    expect(s1High.estimation.totalCredits).toBe(110);
+    expect(s1High.preflight.sufficient).toBe(false);
+    expect(s1High.preflight.shortfall).toBe(60);
+
+    // Setup campaign with 2 eligible leads and 1 already COMPLETED lead
+    const campaign = await prisma.campaign.create({
+      data: {
+        organizationId: orgId,
+        niche: "Plumbing",
+        serviceType: "SEO",
+        city: "Austin",
+        region: "TX",
+        country: "US",
+        maxLeads: 5,
+      },
+    });
+    const biz1 = await prisma.business.create({
+      data: {
+        organizationId: orgId,
+        name: "Biz 1",
+        normalizedName: "biz 1",
+        city: "Austin",
+        region: "TX",
+        country: "US",
+        provider: "apify",
+        providerId: `pid_${Date.now()}_1`,
+        websiteClass: "OWNED_SITE",
+      },
+    });
+    const biz2 = await prisma.business.create({
+      data: {
+        organizationId: orgId,
+        name: "Biz 2",
+        normalizedName: "biz 2",
+        city: "Austin",
+        region: "TX",
+        country: "US",
+        provider: "apify",
+        providerId: `pid_${Date.now()}_2`,
+        websiteClass: "OWNED_SITE",
+      },
+    });
+    const lead1 = await prisma.campaignLead.create({
+      data: { campaignId: campaign.id, businessId: biz1.id, auditStatus: "COMPLETED", aiStatus: "SKIPPED_GATE" },
+    });
+    const lead2 = await prisma.campaignLead.create({
+      data: { campaignId: campaign.id, businessId: biz2.id, auditStatus: "COMPLETED", aiStatus: "COMPLETED" },
+    });
+
+    const s2Default = await creditService.estimateStage2(orgId, {
+      campaignId: campaign.id,
+      leadIds: [lead1.id, lead2.id],
+    });
+    expect(s2Default.estimation.eligibleLeadCount).toBe(1);
+    expect(s2Default.estimation.totalCredits).toBe(5);
+    expect(s2Default.preflight.sufficient).toBe(true);
+
+    const s2Forced = await creditService.estimateStage2(orgId, {
+      campaignId: campaign.id,
+      leadIds: [lead1.id, lead2.id],
+      force: true,
+    });
+    expect(s2Forced.estimation.eligibleLeadCount).toBe(2);
+    expect(s2Forced.estimation.totalCredits).toBe(10);
+  });
+
+  it("CampaignService.run() rolls back job creation on 402 PaymentRequiredError and handles concurrent runs safely", async () => {
+    const { CampaignRepository } = await import("@features/campaigns/campaign.repository");
+    const { CampaignService } = await import("@features/campaigns/campaign.service");
+    const mockQueue = { enqueue: async () => "q_1", stop: async () => {} } as any;
+    const campaignRepo = new CampaignRepository(prisma);
+    const campaignService = new CampaignService(campaignRepo, mockQueue, creditService);
+
+    // 1. Insufficient balance -> 402 rollback (0 jobs created, status reverted to DRAFT)
+    const orgPoor = await createTestWallet(10);
+    const poorCampaign = await prisma.campaign.create({
+      data: {
+        organizationId: orgPoor,
+        niche: "HVAC",
+        serviceType: "SEO",
+        city: "Miami",
+        region: "FL",
+        country: "US",
+        maxLeads: 5, // needs 55 credits
+        status: "DRAFT",
+      },
+    });
+
+    await expect(campaignService.run(orgPoor, poorCampaign.id)).rejects.toThrow(PaymentRequiredError);
+
+    const orphanJobs = await prisma.job.findMany({ where: { campaignId: poorCampaign.id } });
+    expect(orphanJobs.length).toBe(0);
+    const poorCampaignAfter = await prisma.campaign.findUnique({ where: { id: poorCampaign.id } });
+    expect(poorCampaignAfter?.status).toBe("DRAFT");
+    const poorAccount = await creditRepo.getAccount(orgPoor);
+    expect(poorAccount?.balance).toBe(10);
+    expect(poorAccount?.reserved).toBe(0);
+
+    // 2. Concurrent campaign runs -> only 1 job and 1 reservation created
+    const orgRich = await createTestWallet(200);
+    const richCampaign = await prisma.campaign.create({
+      data: {
+        organizationId: orgRich,
+        niche: "Roofing",
+        serviceType: "SEO",
+        city: "Dallas",
+        region: "TX",
+        country: "US",
+        maxLeads: 5, // needs 55 credits
+        status: "DRAFT",
+      },
+    });
+
+    await Promise.all([
+      campaignService.run(orgRich, richCampaign.id),
+      campaignService.run(orgRich, richCampaign.id),
+    ]);
+
+    const richJobs = await prisma.job.findMany({ where: { campaignId: richCampaign.id } });
+    expect(richJobs.length).toBe(1);
+    const richAccount = await creditRepo.getAccount(orgRich);
+    expect(richAccount?.balance).toBe(145); // 200 - 55, not 200 - 110
+    expect(richAccount?.reserved).toBe(55);
+    await assertLedgerInvariant(orgRich);
+  });
+
+  it("LeadService.generateBriefs() rolls back on 402 and serializes concurrent overlapping requests", async () => {
+    const { CampaignRepository } = await import("@features/campaigns/campaign.repository");
+    const { LeadService } = await import("@features/campaigns/lead.service");
+    const { JobDispatcher } = await import("@features/jobs/job-dispatcher");
+    const mockQueue = { enqueue: async () => "q_1", stop: async () => {} } as any;
+    const campaignRepo = new CampaignRepository(prisma);
+    const leadService = new LeadService(campaignRepo, creditService);
+    const dispatcher = new JobDispatcher(prisma, mockQueue);
+
+    // 1. Insufficient balance -> 402 rollback (0 INTERPRET jobs, aiStatus unchanged)
+    const orgPoor = await createTestWallet(4); // needs 5 for 1 brief
+    const campPoor = await prisma.campaign.create({
+      data: {
+        organizationId: orgPoor,
+        niche: "Dental",
+        serviceType: "SEO",
+        city: "Austin",
+        region: "TX",
+        country: "US",
+        maxLeads: 5,
+      },
+    });
+    const bizPoor = await prisma.business.create({
+      data: {
+        organizationId: orgPoor,
+        name: "Poor Biz",
+        normalizedName: "poor biz",
+        city: "Austin",
+        region: "TX",
+        country: "US",
+        provider: "apify",
+        providerId: `pid_poor_${Date.now()}`,
+        websiteClass: "OWNED_SITE",
+      },
+    });
+    const leadPoor = await prisma.campaignLead.create({
+      data: { campaignId: campPoor.id, businessId: bizPoor.id, auditStatus: "COMPLETED", aiStatus: "SKIPPED_GATE" },
+    });
+
+    await expect(
+      leadService.generateBriefs(orgPoor, campPoor.id, [leadPoor.id], dispatcher)
+    ).rejects.toThrow(PaymentRequiredError);
+
+    const poorJobs = await prisma.job.findMany({ where: { campaignId: campPoor.id, kind: "INTERPRET" } });
+    expect(poorJobs.length).toBe(0);
+    const leadPoorAfter = await prisma.campaignLead.findUnique({ where: { id: leadPoor.id } });
+    expect(leadPoorAfter?.aiStatus).toBe("SKIPPED_GATE");
+
+    // 2. Concurrent overlapping requests -> serialized by wallet lock, no double reservation
+    const orgRich = await createTestWallet(50);
+    const campRich = await prisma.campaign.create({
+      data: {
+        organizationId: orgRich,
+        niche: "Dental",
+        serviceType: "SEO",
+        city: "Austin",
+        region: "TX",
+        country: "US",
+        maxLeads: 5,
+      },
+    });
+    const bizRich = await prisma.business.create({
+      data: {
+        organizationId: orgRich,
+        name: "Rich Biz",
+        normalizedName: "rich biz",
+        city: "Austin",
+        region: "TX",
+        country: "US",
+        provider: "apify",
+        providerId: `pid_rich_${Date.now()}`,
+        websiteClass: "OWNED_SITE",
+      },
+    });
+    const leadRich = await prisma.campaignLead.create({
+      data: { campaignId: campRich.id, businessId: bizRich.id, auditStatus: "COMPLETED", aiStatus: "SKIPPED_GATE" },
+    });
+
+    const [res1, res2] = await Promise.all([
+      leadService.generateBriefs(orgRich, campRich.id, [leadRich.id], dispatcher),
+      leadService.generateBriefs(orgRich, campRich.id, [leadRich.id], dispatcher),
+    ]);
+
+    expect(res1.batchId).toBe(res2.batchId);
+    const richJobs = await prisma.job.findMany({ where: { campaignId: campRich.id, kind: "INTERPRET" } });
+    expect(richJobs.length).toBe(1);
+    const richAccount = await creditRepo.getAccount(orgRich);
+    expect(richAccount?.balance).toBe(45); // 50 - 5, not 50 - 10
+    expect(richAccount?.reserved).toBe(5);
+    await assertLedgerInvariant(orgRich);
+  });
 });
 

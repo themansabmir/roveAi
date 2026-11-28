@@ -16,7 +16,8 @@
     "dev:agency-web": "turbo run dev --filter=@rove/agency-web",
     "dev:dashboard": "turbo run dev --filter=@rove/dashboard",
     "dev:api": "turbo run dev --filter=@rove/api",
-    "dev:worker": "pnpm --filter @rove/api dev:worker"
+    "dev:worker": "pnpm --filter @rove/api dev:worker",
+    "audit:probe": "pnpm --filter @rove/api audit:probe"
   },
   "devDependencies": {
     "prettier": "^3.3.3",

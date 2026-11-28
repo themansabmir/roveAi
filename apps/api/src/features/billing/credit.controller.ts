@@ -1,7 +1,11 @@
 import { Request, Response, NextFunction } from "express";
 import { UnauthorizedError } from "@core/errors";
 import { CreditService } from "./credit.service";
-import { LedgerQuerySchema } from "./credit.schemas";
+import {
+  EstimateStage1Schema,
+  EstimateStage2Schema,
+  LedgerQuerySchema,
+} from "./credit.schemas";
 
 /**
  * Returns `req.organizationId`, which is set by `requireOrgAccess()` middleware.
@@ -43,6 +47,30 @@ export function createBillingController(creditService: CreditService) {
         const { limit, offset } = LedgerQuerySchema.parse(req.query);
         const ledger = await creditService.getLedger(orgId, { limit, offset });
         res.json({ data: ledger });
+      } catch (err) {
+        next(err);
+      }
+    },
+
+    /** POST /estimate/stage1 — pre-flight estimation for Stage 1 campaign run. */
+    async estimateStage1(req: Request, res: Response, next: NextFunction) {
+      try {
+        const orgId = requiredOrg(req);
+        const input = EstimateStage1Schema.parse(req.body);
+        const result = await creditService.estimateStage1(orgId, input);
+        res.json({ data: result });
+      } catch (err) {
+        next(err);
+      }
+    },
+
+    /** POST /estimate/stage2 — pre-flight estimation for Stage 2 brief generation. */
+    async estimateStage2(req: Request, res: Response, next: NextFunction) {
+      try {
+        const orgId = requiredOrg(req);
+        const input = EstimateStage2Schema.parse(req.body);
+        const result = await creditService.estimateStage2(orgId, input);
+        res.json({ data: result });
       } catch (err) {
         next(err);
       }

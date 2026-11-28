@@ -6,7 +6,11 @@ import { validate } from "../../middleware/validate";
 import { CreditRepository } from "./credit.repository";
 import { CreditService } from "./credit.service";
 import { createBillingController } from "./credit.controller";
-import { LedgerQuerySchema } from "./credit.schemas";
+import {
+  EstimateStage1Schema,
+  EstimateStage2Schema,
+  LedgerQuerySchema,
+} from "./credit.schemas";
 
 export function billingRouter(deps: { prisma: PrismaClient }): Router {
   const router = Router({ mergeParams: true });
@@ -20,6 +24,8 @@ export function billingRouter(deps: { prisma: PrismaClient }): Router {
   router.get("/balance", ctrl.getBalance);
   router.get("/packs", ctrl.listPacks);
   router.get("/ledger", validate(LedgerQuerySchema, "query"), ctrl.getLedger);
+  router.post("/estimate/stage1", validate(EstimateStage1Schema, "body"), ctrl.estimateStage1);
+  router.post("/estimate/stage2", validate(EstimateStage2Schema, "body"), ctrl.estimateStage2);
 
   return router;
 }

@@ -312,8 +312,12 @@ export class CampaignRepository {
     return job ? { id: job.id, status: job.status, attemptCount: job.attemptCount } : null;
   }
 
-  async createJob(campaignId: string, organizationId: string): Promise<JobView> {
-    const job = await this.prisma.job.create({
+  async createJob(
+    campaignId: string,
+    organizationId: string,
+    client: PrismaClient | Prisma.TransactionClient = this.prisma
+  ): Promise<JobView> {
+    const job = await client.job.create({
       data: { campaignId, organizationId, kind: "DISCOVER", status: "PENDING" },
     });
     return { id: job.id, status: job.status, attemptCount: job.attemptCount };
@@ -555,25 +559,25 @@ export class CampaignRepository {
       ...(opts.prospectStatus ? { prospectStatus: opts.prospectStatus } : {}),
       ...(opts.scoreMin != null || opts.scoreMax != null
         ? {
-            opportunityScore: {
-              ...(opts.scoreMin != null ? { gte: opts.scoreMin } : {}),
-              ...(opts.scoreMax != null ? { lte: opts.scoreMax } : {}),
-            },
-          }
+          opportunityScore: {
+            ...(opts.scoreMin != null ? { gte: opts.scoreMin } : {}),
+            ...(opts.scoreMax != null ? { lte: opts.scoreMax } : {}),
+          },
+        }
         : {}),
       ...(opts.tagIds?.length
         ? { tags: { some: { tagId: { in: opts.tagIds } } } }
         : {}),
       ...(opts.search
         ? {
-            business: {
-              OR: [
-                { name: { contains: opts.search, mode: "insensitive" as const } },
-                { city: { contains: opts.search, mode: "insensitive" as const } },
-                { normalizedDomain: { contains: opts.search, mode: "insensitive" as const } },
-              ],
-            },
-          }
+          business: {
+            OR: [
+              { name: { contains: opts.search, mode: "insensitive" as const } },
+              { city: { contains: opts.search, mode: "insensitive" as const } },
+              { normalizedDomain: { contains: opts.search, mode: "insensitive" as const } },
+            ],
+          },
+        }
         : {}),
     };
 
@@ -621,8 +625,8 @@ export class CampaignRepository {
         const resolvedAiStatus = r.brief
           ? (r.brief.aiStatus ?? "COMPLETED")
           : isGenerating
-          ? "PENDING"
-          : (r.aiStatus === "PENDING" ? "SKIPPED_GATE" : r.aiStatus);
+            ? "PENDING"
+            : (r.aiStatus === "PENDING" ? "SKIPPED_GATE" : r.aiStatus);
 
         return {
           id: r.id,
@@ -640,10 +644,10 @@ export class CampaignRepository {
           audits: r.audits,
           brief: r.brief
             ? {
-                id: r.brief.id,
-                aiStatus: r.brief.aiStatus,
-                headlineOpportunity: r.brief.headlineOpportunity,
-              }
+              id: r.brief.id,
+              aiStatus: r.brief.aiStatus,
+              headlineOpportunity: r.brief.headlineOpportunity,
+            }
             : null,
         };
       }),
@@ -678,8 +682,8 @@ export class CampaignRepository {
     const resolvedAiStatus = r.brief
       ? (r.brief.aiStatus ?? "COMPLETED")
       : isGenerating
-      ? "PENDING"
-      : (r.aiStatus === "PENDING" ? "SKIPPED_GATE" : r.aiStatus);
+        ? "PENDING"
+        : (r.aiStatus === "PENDING" ? "SKIPPED_GATE" : r.aiStatus);
 
     return {
       id: r.id,
@@ -723,19 +727,19 @@ export class CampaignRepository {
       })),
       brief: r.brief
         ? {
-            id: r.brief.id,
-            status: r.brief.status,
-            aiStatus: r.brief.aiStatus,
-            headlineOpportunity: r.brief.headlineOpportunity,
-            suggestedService: r.brief.suggestedService,
-            confidence: r.brief.confidence,
-            valueProposition: r.brief.valueProposition,
-            outreachAngle: r.brief.outreachAngle,
-            coldEmailDraft: r.brief.coldEmailDraft,
-            callScriptDraft: r.brief.callScriptDraft,
-            content: r.brief.content,
-            modelName: r.brief.modelName,
-          }
+          id: r.brief.id,
+          status: r.brief.status,
+          aiStatus: r.brief.aiStatus,
+          headlineOpportunity: r.brief.headlineOpportunity,
+          suggestedService: r.brief.suggestedService,
+          confidence: r.brief.confidence,
+          valueProposition: r.brief.valueProposition,
+          outreachAngle: r.brief.outreachAngle,
+          coldEmailDraft: r.brief.coldEmailDraft,
+          callScriptDraft: r.brief.callScriptDraft,
+          content: r.brief.content,
+          modelName: r.brief.modelName,
+        }
         : null,
     };
   }
@@ -912,9 +916,10 @@ export class CampaignRepository {
     organizationId: string,
     campaignId: string,
     leadIds: string[],
-    force = false
+    force = false,
+    client: PrismaClient | Prisma.TransactionClient = this.prisma
   ): Promise<{ id: string; aiStatus: AiStatus; auditStatus: AuditStatus }[]> {
-    return this.prisma.campaignLead.findMany({
+    return client.campaignLead.findMany({
       where: {
         id: { in: leadIds },
         campaignId,
@@ -985,8 +990,8 @@ export class CampaignRepository {
       const resolvedAiStatus = r.brief
         ? (r.brief.aiStatus ?? "COMPLETED")
         : isGenerating
-        ? "PENDING"
-        : (r.aiStatus === "PENDING" ? "SKIPPED_GATE" : r.aiStatus);
+          ? "PENDING"
+          : (r.aiStatus === "PENDING" ? "SKIPPED_GATE" : r.aiStatus);
 
       return {
         id: r.id,
@@ -1004,16 +1009,16 @@ export class CampaignRepository {
         audits: r.audits,
         brief: r.brief
           ? {
-              id: r.brief.id,
-              aiStatus: r.brief.aiStatus,
-              headlineOpportunity: r.brief.headlineOpportunity,
-              suggestedService: r.brief.suggestedService,
-              confidence: r.brief.confidence,
-              valueProposition: r.brief.valueProposition,
-              outreachAngle: r.brief.outreachAngle,
-              coldEmailDraft: r.brief.coldEmailDraft,
-              callScriptDraft: r.brief.callScriptDraft,
-            }
+            id: r.brief.id,
+            aiStatus: r.brief.aiStatus,
+            headlineOpportunity: r.brief.headlineOpportunity,
+            suggestedService: r.brief.suggestedService,
+            confidence: r.brief.confidence,
+            valueProposition: r.brief.valueProposition,
+            outreachAngle: r.brief.outreachAngle,
+            coldEmailDraft: r.brief.coldEmailDraft,
+            callScriptDraft: r.brief.callScriptDraft,
+          }
           : null,
       };
     });
@@ -1080,19 +1085,19 @@ function toDetail(row: DetailRow): CampaignDetail {
       })),
       brief: lead.brief
         ? {
-            id: lead.brief.id,
-            status: lead.brief.status,
-            aiStatus: lead.brief.aiStatus,
-            headlineOpportunity: lead.brief.headlineOpportunity,
-            suggestedService: lead.brief.suggestedService,
-            confidence: lead.brief.confidence,
-            valueProposition: lead.brief.valueProposition,
-            outreachAngle: lead.brief.outreachAngle,
-            coldEmailDraft: lead.brief.coldEmailDraft,
-            callScriptDraft: lead.brief.callScriptDraft,
-            content: lead.brief.content,
-            modelName: lead.brief.modelName,
-          }
+          id: lead.brief.id,
+          status: lead.brief.status,
+          aiStatus: lead.brief.aiStatus,
+          headlineOpportunity: lead.brief.headlineOpportunity,
+          suggestedService: lead.brief.suggestedService,
+          confidence: lead.brief.confidence,
+          valueProposition: lead.brief.valueProposition,
+          outreachAngle: lead.brief.outreachAngle,
+          coldEmailDraft: lead.brief.coldEmailDraft,
+          callScriptDraft: lead.brief.callScriptDraft,
+          content: lead.brief.content,
+          modelName: lead.brief.modelName,
+        }
         : null,
     })),
   };

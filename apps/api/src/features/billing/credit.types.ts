@@ -1,12 +1,23 @@
 import { CreditTxKind, ReservationStatus } from "@prisma/client";
 import { BadRequestError } from "@core/errors";
 
-export const CREDIT_RATES = {
-  MAPS_RECORD: 1,
-  WEBSITE_PAGE: 1,
-  LIGHTHOUSE_RUN: 2,
-  BRIEF: 5,
-} as const;
+// Re-export shared billing constants and estimation functions
+// so API consumers import from one place.
+export {
+  CREDIT_RATES,
+  DEFAULT_CRAWL_MAX_PAGES,
+  estimateStage1Cost,
+  estimateStage2Cost,
+  computePreflightStatus,
+} from "@rove/billing-shared";
+export type {
+  Stage1CostInput,
+  Stage1CostResult,
+  Stage2CostInput,
+  Stage2CostResult,
+  PreflightInput,
+  PreflightStatus,
+} from "@rove/billing-shared";
 
 export interface CreditAccountView {
   id: string;
@@ -135,4 +146,49 @@ export function validateNonNegativeInteger(value: number, fieldName: string): vo
   if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
     throw new BadRequestError(`${fieldName} must be a non-negative integer.`);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Phase B — Pre-flight Estimation View Types
+// ---------------------------------------------------------------------------
+
+/** Response view for POST /billing/estimate/stage1. */
+export interface Stage1EstimationView {
+  estimation: {
+    totalCredits: number;
+    breakdown: {
+      mapsRecords: number;
+      mapsCredits: number;
+      websitePages: number;
+      crawlCredits: number;
+      psiRuns: number;
+      psiCredits: number;
+      maxPagesPerLead: number;
+    };
+  };
+  preflight: {
+    estimatedCredits: number;
+    availableCredits: number;
+    remainingAfter: number;
+    shortfall: number;
+    sufficient: boolean;
+    needsReconciliation: boolean;
+  };
+}
+
+/** Response view for POST /billing/estimate/stage2. */
+export interface Stage2EstimationView {
+  estimation: {
+    totalCredits: number;
+    eligibleLeadCount: number;
+    creditsPerBrief: number;
+  };
+  preflight: {
+    estimatedCredits: number;
+    availableCredits: number;
+    remainingAfter: number;
+    shortfall: number;
+    sufficient: boolean;
+    needsReconciliation: boolean;
+  };
 }
