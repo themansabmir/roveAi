@@ -298,6 +298,7 @@ enum ReservationStatus {
   CAPTURED
   RELEASED
   EXPIRED
+  NEEDS_RECONCILIATION
 }
 
 enum PaymentStatus {
@@ -1316,18 +1317,15 @@ model UsageEvent {
 // ---------------------------------------------------------------------------
 
 model CreditAccount {
-  id              String    @id @default(cuid())
-  organizationId  String    @unique
-  balance         Int       @default(0) // available
-  reserved        Int       @default(0)
-  lifetimeGranted Int       @default(0)
-  isFrozen        Boolean   @default(false)
-  frozenAt        DateTime? @db.Timestamptz
-  updatedAt       DateTime  @updatedAt @db.Timestamptz
+  id              String   @id @default(cuid())
+  organizationId  String   @unique
+  balance         Int      @default(0) // available
+  reserved        Int      @default(0)
+  lifetimeGranted Int      @default(0)
+  updatedAt       DateTime @updatedAt @db.Timestamptz
 
   organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
 
-  @@index([organizationId, isFrozen])
   @@map("credit_account")
 }
 
@@ -1341,6 +1339,7 @@ model CreditReservation {
   idempotencyKey String            @unique @db.VarChar(255)
   estimated      Int
   captured       Int               @default(0)
+  uncovered      Int               @default(0)
   status         ReservationStatus @default(OPEN)
   createdAt      DateTime          @default(now()) @db.Timestamptz
   updatedAt      DateTime          @updatedAt @db.Timestamptz

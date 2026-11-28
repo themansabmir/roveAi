@@ -14,8 +14,6 @@ export interface CreditAccountView {
   balance: number;
   reserved: number;
   lifetimeGranted: number;
-  isFrozen: boolean;
-  frozenAt: Date | null;
   updatedAt: Date;
 }
 
@@ -29,6 +27,7 @@ export interface CreditReservationView {
   idempotencyKey: string;
   estimated: number;
   captured: number;
+  uncovered: number;
   status: ReservationStatus;
   createdAt: Date;
   updatedAt: Date;
@@ -45,6 +44,32 @@ export interface CreditLedgerView {
   paymentId: string | null;
   reason: string;
   createdAt: Date;
+}
+
+/** Balance summary returned by the billing API. */
+export interface BalanceView {
+  balance: number;
+  reserved: number;
+  lifetimeGranted: number;
+}
+
+/** Active credit pack for display. */
+export interface CreditPackView {
+  id: string;
+  code: string;
+  name: string;
+  credits: number;
+  priceCents: number;
+  currency: string;
+  sortOrder: number;
+}
+
+/** Paginated ledger response. */
+export interface PaginatedLedgerView {
+  items: CreditLedgerView[];
+  total: number;
+  limit: number;
+  offset: number;
 }
 
 export interface ReserveCreditInput {
@@ -88,6 +113,9 @@ export interface Stage1SettlementResult {
     psiRunCount: number;
   };
   refundedCredits: number;
+  collectedCredits: number;
+  uncoveredCredits: number;
+  needsReconciliation: boolean;
 }
 
 export interface Stage2SettlementResult {
@@ -108,4 +136,3 @@ export function validateNonNegativeInteger(value: number, fieldName: string): vo
     throw new BadRequestError(`${fieldName} must be a non-negative integer.`);
   }
 }
-

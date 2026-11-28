@@ -8,7 +8,12 @@ import {
   validateNonNegativeInteger,
   validatePositiveInteger,
 } from "./credit.types";
-import { BadRequestError, ConflictError, ForbiddenError } from "@core/errors";
+import {
+  BadRequestError,
+  ConflictError,
+  InternalServerError,
+  PaymentRequiredError,
+} from "@core/errors";
 
 const hasRealDb = Boolean(
   process.env.DATABASE_URL && !process.env.DATABASE_URL.includes("HOST-pooler.REGION.aws.neon.tech")
@@ -75,7 +80,6 @@ describe.skipIf(!hasRealDb)("Credit Engine & Invariant (Database Integration Tes
             balance: initialBalance,
             reserved: 0,
             lifetimeGranted: initialBalance,
-            isFrozen: false,
           },
         },
         creditLedger: {
@@ -111,7 +115,6 @@ describe.skipIf(!hasRealDb)("Credit Engine & Invariant (Database Integration Tes
     expect(account?.balance).toBe(50);
     expect(account?.reserved).toBe(0);
     expect(account?.lifetimeGranted).toBe(50);
-    expect(account?.isFrozen).toBe(false);
 
     await assertLedgerInvariant(orgId);
   });
@@ -246,60 +249,268 @@ describe.skipIf(!hasRealDb)("Credit Engine & Invariant (Database Integration Tes
     await assertLedgerInvariant(orgId);
   });
 
-  it("handles exceptional overage: debits balance into negative, freezes account, and unfreezes on grant", async () => {
+  it("rejects reserve with PaymentRequiredError (402) when balance is insufficient", async () => {
+    const orgId = await createTestWallet(20);
+
+    await expect(
+      creditService.reserve({
+        organizationId: orgId,
+        idempotencyKey: `test:insuff:${Date.now()}`,
+        estimatedCredits: 50,
+      })
+    ).rejects.toThrow(PaymentRequiredError);
+
+    try {
+      await creditService.reserve({
+        organizationId: orgId,
+        idempotencyKey: `test:insuff2:${Date.now()}`,
+        estimatedCredits: 50,
+      });
+    } catch (err) {
+      expect(err).toBeInstanceOf(PaymentRequiredError);
+      const payErr = err as PaymentRequiredError;
+      expect(payErr.statusCode).toBe(402);
+      expect(payErr.code).toBe("PAYMENT_REQUIRED");
+      expect(payErr.details).toEqual({ required: 50, available: 20, shortfall: 30 });
+    }
+  });
+
+  it("handles overconsumption covered by available balance without NEEDS_RECONCILIATION", async () => {
     const orgId = await createTestWallet(50);
 
     const res = await creditService.reserve({
       organizationId: orgId,
+      idempotencyKey: `test:overcov:${Date.now()}`,
+      estimatedCredits: 20,
+    });
+
+    // Available balance is 30; actual is 35 (overage of 15 <= 30)
+    const committed = await creditService.commit({
+      organizationId: orgId,
+      reservationId: res.id,
+      actualCredits: 35,
+      reason: "Covered overage",
+    });
+
+    expect(committed.status).toBe("CAPTURED");
+    expect(committed.captured).toBe(35);
+    expect(committed.uncovered).toBe(0);
+
+    const account = await creditRepo.getAccount(orgId);
+    expect(account?.balance).toBe(15);
+    expect(account?.reserved).toBe(0);
+    await assertLedgerInvariant(orgId);
+  });
+
+  it("handles uncovered overage: sets NEEDS_RECONCILIATION (balance >= 0), blocks new reserves, and reconciles FIFO on grant", async () => {
+    const orgId = await createTestWallet(50);
+
+    // Also create a second reservation that stays OPEN to verify idempotency ordering
+    const openKey = `test:open-before-recon:${Date.now()}`;
+    const openRes = await creditService.reserve({
+      organizationId: orgId,
+      idempotencyKey: openKey,
+      estimatedCredits: 10,
+    });
+
+    const res = await creditService.reserve({
+      organizationId: orgId,
       idempotencyKey: `test:res:${Date.now()}:5`,
-      estimatedCredits: 50,
+      estimatedCredits: 40,
     });
 
     let account = await creditRepo.getAccount(orgId);
     expect(account?.balance).toBe(0);
     expect(account?.reserved).toBe(50);
 
-    // Actual usage exceeds reservation by 25 credits
+    // Actual usage exceeds reservation by 25 credits, and available balance is 0
     const committed = await creditService.commit({
       organizationId: orgId,
       reservationId: res.id,
-      actualCredits: 75,
+      actualCredits: 65,
       reason: "Overage incurred",
     });
 
-    expect(committed.status).toBe("CAPTURED");
-    expect(committed.captured).toBe(75);
+    expect(committed.status).toBe("NEEDS_RECONCILIATION");
+    expect(committed.captured).toBe(40);
+    expect(committed.uncovered).toBe(25);
 
     account = await creditRepo.getAccount(orgId);
-    expect(account?.balance).toBe(-25);
-    expect(account?.reserved).toBe(0);
-    expect(account?.isFrozen).toBe(true);
-    expect(account?.frozenAt).not.toBeNull();
-
-    // Invariant holds even when balance is negative!
+    expect(account?.balance).toBe(0); // Never negative!
+    expect(account?.reserved).toBe(10); // Only openRes remains reserved
     await assertLedgerInvariant(orgId);
 
-    // Subsequent reservation must be rejected while frozen
+    // Subsequent NEW reservation must be rejected with 402 PaymentRequiredError while NEEDS_RECONCILIATION exists
     await expect(
       creditService.reserve({
         organizationId: orgId,
         idempotencyKey: `test:res:${Date.now()}:blocked`,
-        estimatedCredits: 10,
+        estimatedCredits: 5,
       })
-    ).rejects.toThrow(ForbiddenError);
+    ).rejects.toThrow(PaymentRequiredError);
 
-    // Grant credits to clear the negative balance
+    // Idempotent retry of existing OPEN reservation MUST still succeed!
+    const retriedOpen = await creditService.reserve({
+      organizationId: orgId,
+      idempotencyKey: openKey,
+      estimatedCredits: 10,
+    });
+    expect(retriedOpen.id).toBe(openRes.id);
+
+    // Partial grant (10 < 25) settles 10 uncovered, leaves 15 uncovered and status NEEDS_RECONCILIATION
+    const afterPartial = await creditService.grant({
+      organizationId: orgId,
+      amount: 10,
+      reason: "Partial top-up",
+      isPurchase: true,
+    });
+    expect(afterPartial.balance).toBe(0);
+    const partialRes = await creditRepo.findReservationById(res.id);
+    expect(partialRes?.status).toBe("NEEDS_RECONCILIATION");
+    expect(partialRes?.captured).toBe(50);
+    expect(partialRes?.uncovered).toBe(15);
+    await assertLedgerInvariant(orgId);
+
+    // Grant 100 credits to clear remaining 15 uncovered + leave 85 available
     const restored = await creditService.grant({
       organizationId: orgId,
       amount: 100,
-      reason: "Payment to clear negative balance",
+      reason: "Payment to clear uncovered balance",
       isPurchase: true,
     });
 
-    expect(restored.balance).toBe(75); // -25 + 100 = 75
-    expect(restored.isFrozen).toBe(false);
-    expect(restored.frozenAt).toBeNull();
+    expect(restored.balance).toBe(85); // 100 - 15 = 85
+    const settledRes = await creditRepo.findReservationById(res.id);
+    expect(settledRes?.status).toBe("CAPTURED");
+    expect(settledRes?.captured).toBe(65);
+    expect(settledRes?.uncovered).toBe(0);
     await assertLedgerInvariant(orgId);
+
+    // Verify separate PURCHASE and ADJUST ledger entries exist
+    const { items: ledgerItems } = await creditRepo.listLedgerPaginated(orgId, { limit: 20, offset: 0 });
+    const adjustEntries = ledgerItems.filter((l) => l.kind === "ADJUST" && l.reservationId === res.id);
+    expect(adjustEntries.length).toBe(2);
+    expect(adjustEntries.reduce((s, e) => s + e.amount, 0)).toBe(-25);
+
+    // Release the remaining openRes to clean up
+    await creditService.release({
+      organizationId: orgId,
+      reservationId: openRes.id,
+      reason: "Cleanup",
+    });
+    await assertLedgerInvariant(orgId);
+  });
+
+  it("enforces cross-tenant guard on commit and release", async () => {
+    const orgA = await createTestWallet(100);
+    const orgB = await createTestWallet(100);
+
+    const resA = await creditService.reserve({
+      organizationId: orgA,
+      idempotencyKey: `test:xtenant:${Date.now()}`,
+      estimatedCredits: 20,
+    });
+
+    await expect(
+      creditService.commit({
+        organizationId: orgB,
+        reservationId: resA.id,
+        actualCredits: 10,
+        reason: "Cross-tenant attempt",
+      })
+    ).rejects.toThrow(ConflictError);
+
+    await expect(
+      creditService.release({
+        organizationId: orgB,
+        reservationId: resA.id,
+        reason: "Cross-tenant release",
+      })
+    ).rejects.toThrow(ConflictError);
+  });
+
+  it("throws InternalServerError (500) when wallet is missing for an existing org without auto-creating", async () => {
+    const rand = `${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+    const orgWithoutWallet = await prisma.organization.create({
+      data: {
+        name: `No Wallet Org ${rand}`,
+        slug: `no-wallet-${rand}`,
+      },
+    });
+    createdOrgIds.push(orgWithoutWallet.id);
+
+    await expect(creditService.getBalance(orgWithoutWallet.id)).rejects.toThrow(InternalServerError);
+    await expect(
+      creditService.reserve({
+        organizationId: orgWithoutWallet.id,
+        idempotencyKey: `test:missing-wallet:${Date.now()}`,
+        estimatedCredits: 10,
+      })
+    ).rejects.toThrow(InternalServerError);
+
+    const account = await creditRepo.getAccount(orgWithoutWallet.id);
+    expect(account).toBeNull();
+  });
+
+  it("serializes concurrent reservations safely without negative balance", async () => {
+    const orgId = await createTestWallet(50);
+
+    const results = await Promise.allSettled([
+      creditService.reserve({
+        organizationId: orgId,
+        idempotencyKey: `test:conc:1:${Date.now()}`,
+        estimatedCredits: 30,
+      }),
+      creditService.reserve({
+        organizationId: orgId,
+        idempotencyKey: `test:conc:2:${Date.now()}`,
+        estimatedCredits: 30,
+      }),
+    ]);
+
+    const fulfilled = results.filter((r) => r.status === "fulfilled");
+    const rejected = results.filter((r) => r.status === "rejected");
+
+    expect(fulfilled.length).toBe(1);
+    expect(rejected.length).toBe(1);
+    expect((rejected[0] as PromiseRejectedResult).reason).toBeInstanceOf(PaymentRequiredError);
+
+    const account = await creditRepo.getAccount(orgId);
+    expect(account?.balance).toBe(20);
+    expect(account?.reserved).toBe(30);
+    await assertLedgerInvariant(orgId);
+  });
+
+  it("returns balance, active packs, and paginated ledger via billing read methods", async () => {
+    const orgId = await createTestWallet(100);
+    await creditService.grant({
+      organizationId: orgId,
+      amount: 50,
+      reason: "Bonus grant",
+    });
+
+    const balance = await creditService.getBalance(orgId);
+    expect(balance).toEqual({
+      balance: 150,
+      reserved: 0,
+      lifetimeGranted: 150,
+    });
+
+    const packs = await creditService.listPacks();
+    expect(Array.isArray(packs)).toBe(true);
+    for (let i = 1; i < packs.length; i++) {
+      expect(packs[i].sortOrder).toBeGreaterThanOrEqual(packs[i - 1].sortOrder);
+    }
+
+    const page1 = await creditService.getLedger(orgId, { limit: 1, offset: 0 });
+    expect(page1.total).toBe(2);
+    expect(page1.items.length).toBe(1);
+    expect(page1.limit).toBe(1);
+    expect(page1.offset).toBe(0);
+
+    const page2 = await creditService.getLedger(orgId, { limit: 1, offset: 1 });
+    expect(page2.items.length).toBe(1);
+    expect(page2.items[0].id).not.toBe(page1.items[0].id);
   });
 
   it("guarantees reservation idempotency across OPEN, CAPTURED, and RELEASED states", async () => {

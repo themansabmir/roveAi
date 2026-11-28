@@ -2,6 +2,7 @@ import { JobKind, Prisma, PrismaClient } from "@prisma/client";
 import { startOfUtcMonth } from "@features/campaigns/campaign.repository";
 import { JobDispatcher } from "@features/jobs/job-dispatcher";
 import { CreditRepository } from "@features/billing/credit.repository";
+import { CreditService } from "@features/billing/credit.service";
 import { exceedsCeiling } from "./budget";
 import { canonicalAuditUrl } from "./url";
 
@@ -157,7 +158,8 @@ export class AuditScheduler {
         });
         if (campaign) {
           const creditRepo = new CreditRepository(this.prisma);
-          await creditRepo.settleStage1InTx(tx, {
+          const creditService = new CreditService(creditRepo);
+          await creditService.settleStage1InTx(tx, {
             organizationId: campaign.organizationId,
             campaignId,
             runId: discoverJob.id,

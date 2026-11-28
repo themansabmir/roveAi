@@ -2,6 +2,7 @@ import { Prisma, PrismaClient, ReservationStatus } from "@prisma/client";
 import {
   CreditAccountView,
   CreditLedgerView,
+  CreditPackView,
   CreditReservationView,
   ReserveCreditInput,
 } from "./credit.types";
@@ -24,7 +25,7 @@ export class CreditRepository {
    */
   async getAccountForUpdate(tx: Prisma.TransactionClient, organizationId: string): Promise<CreditAccountView | null> {
     const rows = await tx.$queryRaw<CreditAccountView[]>`
-      SELECT "id", "organizationId", "balance", "reserved", "lifetimeGranted", "isFrozen", "frozenAt", "updatedAt"
+      SELECT "id", "organizationId", "balance", "reserved", "lifetimeGranted", "updatedAt"
       FROM "credit_account"
       WHERE "organizationId" = ${organizationId}
       FOR UPDATE
@@ -103,7 +104,7 @@ export class CreditRepository {
   async updateReservation(
     tx: Prisma.TransactionClient,
     reservationId: string,
-    data: { status?: ReservationStatus; captured?: number }
+    data: { status?: ReservationStatus; captured?: number; uncovered?: number }
   ): Promise<CreditReservationView> {
     return tx.creditReservation.update({
       where: { id: reservationId },
@@ -118,8 +119,6 @@ export class CreditRepository {
       balance?: number;
       reserved?: number;
       lifetimeGranted?: number;
-      isFrozen?: boolean;
-      frozenAt?: Date | null;
     }
   ): Promise<CreditAccountView> {
     return tx.creditAccount.update({
@@ -250,76 +249,76 @@ export class CreditRepository {
   }
 
   /**
-   * Settles Stage 1 reservation inside an existing database transaction client.
-   * Guarantees atomic campaign completion and credit settlement.
+   * Finds NEEDS_RECONCILIATION reservations for an organization, ordered FIFO by creation.
    */
-  async settleStage1InTx(
+  async findNeedsReconciliationReservations(
     tx: Prisma.TransactionClient,
-    params: {
-      organizationId: string;
-      campaignId: string;
-      runId: string;
-    }
-  ): Promise<CreditReservationView | null> {
-    const reservation = await tx.creditReservation.findFirst({
+    organizationId: string
+  ): Promise<CreditReservationView[]> {
+    return tx.creditReservation.findMany({
       where: {
-        organizationId: params.organizationId,
-        campaignId: params.campaignId,
-        runId: params.runId,
-        status: "OPEN",
+        organizationId,
+        status: "NEEDS_RECONCILIATION",
+        uncovered: { gt: 0 },
+      },
+      orderBy: { createdAt: "asc" },
+    });
+  }
+
+  /**
+   * Sum of uncovered credits across all NEEDS_RECONCILIATION reservations for an organization.
+   */
+  async sumUncoveredReconciliation(
+    tx: Prisma.TransactionClient,
+    organizationId: string
+  ): Promise<number> {
+    const result = await tx.creditReservation.aggregate({
+      where: {
+        organizationId,
+        status: "NEEDS_RECONCILIATION",
+      },
+      _sum: { uncovered: true },
+    });
+    return result._sum.uncovered ?? 0;
+  }
+
+  /**
+   * Lists active credit packs sorted by sortOrder.
+   */
+  async listActivePacks(client: DbClient = this.prisma): Promise<CreditPackView[]> {
+    return client.creditPack.findMany({
+      where: { active: true },
+      orderBy: { sortOrder: "asc" },
+      select: {
+        id: true,
+        code: true,
+        name: true,
+        credits: true,
+        priceCents: true,
+        currency: true,
+        sortOrder: true,
       },
     });
+  }
 
-    if (!reservation) {
-      return null;
-    }
-
-    const account = await this.getAccountForUpdate(tx, params.organizationId);
-    if (!account) return null;
-
-    const usage = await this.getUsageCountsForRun(tx, params.organizationId, params.runId);
-    const actualCredits =
-      usage.mapsCount * 1 + usage.crawlPageCount * 1 + usage.psiRunCount * 2;
-
-    let newBalance = account.balance;
-    const newReserved = account.reserved - reservation.estimated;
-    let isFrozen = account.isFrozen;
-    let frozenAt = account.frozenAt;
-
-    if (actualCredits <= reservation.estimated) {
-      const unused = reservation.estimated - actualCredits;
-      newBalance += unused;
-    } else {
-      const overage = actualCredits - reservation.estimated;
-      newBalance -= overage;
-      if (newBalance < 0 && !isFrozen) {
-        isFrozen = true;
-        frozenAt = new Date();
-      }
-    }
-
-    await this.updateAccount(tx, params.organizationId, {
-      balance: newBalance,
-      reserved: newReserved,
-      isFrozen,
-      frozenAt,
-    });
-
-    const updatedReservation = await this.updateReservation(tx, reservation.id, {
-      status: "CAPTURED",
-      captured: actualCredits,
-    });
-
-    await this.appendLedger(tx, {
-      organizationId: params.organizationId,
-      kind: "COMMIT",
-      amount: -actualCredits,
-      balanceAfter: newBalance,
-      reason: `Stage 1 settlement for campaign ${params.campaignId} run ${params.runId} (${usage.mapsCount} maps, ${usage.crawlPageCount} crawl pages, ${usage.psiRunCount} PSI runs)`,
-      reservationId: reservation.id,
-    });
-
-    return updatedReservation;
+  /**
+   * Paginated ledger history for an organization.
+   */
+  async listLedgerPaginated(
+    organizationId: string,
+    opts: { limit: number; offset: number },
+    client: DbClient = this.prisma
+  ): Promise<{ items: CreditLedgerView[]; total: number }> {
+    const [items, total] = await Promise.all([
+      client.creditLedger.findMany({
+        where: { organizationId },
+        orderBy: { createdAt: "desc" },
+        take: opts.limit,
+        skip: opts.offset,
+      }),
+      client.creditLedger.count({ where: { organizationId } }),
+    ]);
+    return { items, total };
   }
 
   isUniqueViolation(err: unknown): boolean {

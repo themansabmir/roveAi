@@ -3,6 +3,7 @@ import { AuditJobPayload } from "@plugins/queue/queue.types";
 import { JobPublisher } from "./audit-scheduler";
 import { campaignOutcome, leadAuditStatus, REQUIRED_MODULES } from "./join";
 import { CreditRepository } from "@features/billing/credit.repository";
+import { CreditService } from "@features/billing/credit.service";
 
 export async function publishIfReady(
   prisma: PrismaClient,
@@ -73,7 +74,8 @@ export async function publishIfReady(
       if (won.count === 1) {
         console.log(`[JoinBarrier.publishIfReady] 💳 Coordinating atomic Stage 1 settlement for run ${discoverJob.id}...`);
         const creditRepo = new CreditRepository(prisma);
-        await creditRepo.settleStage1InTx(tx, {
+        const creditService = new CreditService(creditRepo);
+        await creditService.settleStage1InTx(tx, {
           organizationId: payload.organizationId,
           campaignId: payload.campaignId,
           runId: discoverJob.id,

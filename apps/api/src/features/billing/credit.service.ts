@@ -1,12 +1,21 @@
-import { BadRequestError, ConflictError, ForbiddenError, NotFoundError } from "@core/errors";
+import {
+  ConflictError,
+  InternalServerError,
+  NotFoundError,
+  PaymentRequiredError,
+} from "@core/errors";
 import { logger } from "@core/logger";
+import { Prisma } from "@prisma/client";
 import { CreditRepository } from "./credit.repository";
 import {
+  BalanceView,
   CREDIT_RATES,
   CreditAccountView,
+  CreditPackView,
   CreditReservationView,
   CommitCreditInput,
   GrantCreditInput,
+  PaginatedLedgerView,
   ReleaseCreditInput,
   ReserveCreditInput,
   Stage1SettlementResult,
@@ -19,9 +28,55 @@ import { DISPATCH_LEASE_MS } from "@features/jobs/job-dispatcher";
 export class CreditService {
   constructor(private readonly repository: CreditRepository) {}
 
+  // ---------------------------------------------------------------------------
+  // Billing Read APIs
+  // ---------------------------------------------------------------------------
+
+  /** Returns the balance summary for an organization. */
+  async getBalance(organizationId: string): Promise<BalanceView> {
+    const account = await this.repository.getAccount(organizationId);
+    if (!account) {
+      throw new InternalServerError(
+        `Credit account not found for organization ${organizationId}. This indicates a workspace initialization error.`
+      );
+    }
+    return {
+      balance: account.balance,
+      reserved: account.reserved,
+      lifetimeGranted: account.lifetimeGranted,
+    };
+  }
+
+  /** Lists active credit packs. */
+  async listPacks(): Promise<CreditPackView[]> {
+    return this.repository.listActivePacks();
+  }
+
+  /** Returns paginated ledger history for an organization. */
+  async getLedger(
+    organizationId: string,
+    query: { limit: number; offset: number }
+  ): Promise<PaginatedLedgerView> {
+    const { items, total } = await this.repository.listLedgerPaginated(
+      organizationId,
+      query
+    );
+    return { items, total, limit: query.limit, offset: query.offset };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Core Credit Operations
+  // ---------------------------------------------------------------------------
+
   /**
    * Reserves credits for an upcoming asynchronous operation.
    * Atomic, row-locked, and idempotent by idempotencyKey.
+   *
+   * Ordering under the wallet lock:
+   * 1. Idempotency check (return existing OPEN/CAPTURED without re-reserving)
+   * 2. Reconciliation check (block new reserves if unresolved NEEDS_RECONCILIATION)
+   * 3. Balance check (reject if insufficient)
+   * 4. Mutate (debit balance, increment reserved, create reservation, append ledger)
    */
   async reserve(input: ReserveCreditInput): Promise<CreditReservationView> {
     validatePositiveInteger(input.estimatedCredits, "estimatedCredits");
@@ -40,7 +95,15 @@ export class CreditService {
     try {
       return await this.repository.prisma.$transaction(
         async (tx) => {
-          // Re-check under lock in case of concurrent execution
+          // 1. Lock the organization wallet row FIRST (wallet-first locking order)
+          const account = await this.repository.getAccountForUpdate(tx, input.organizationId);
+          if (!account) {
+            throw new InternalServerError(
+              `Credit account not found for organization ${input.organizationId}. This indicates a workspace initialization error.`
+            );
+          }
+
+          // 2. Idempotency check under lock in case of concurrent execution
           const existingInTx = await this.repository.findReservationByKey(input.idempotencyKey, tx);
           if (existingInTx) {
             if (existingInTx.status === "OPEN" || existingInTx.status === "CAPTURED") {
@@ -51,24 +114,28 @@ export class CreditService {
             );
           }
 
-          // Lock the organization wallet row
-          const account = await this.repository.getAccountForUpdate(tx, input.organizationId);
-          if (!account) {
-            throw new NotFoundError("Credit account not found for organization.");
-          }
-
-          if (account.isFrozen) {
-            throw new ForbiddenError(
-              "Credit account is frozen due to outstanding negative balance. Please purchase credits to unfreeze."
+          // 3. Reconciliation check: block new reserves if outstanding uncovered credits
+          const totalUncovered = await this.repository.sumUncoveredReconciliation(tx, input.organizationId);
+          if (totalUncovered > 0) {
+            throw new PaymentRequiredError(
+              `Cannot reserve credits: ${totalUncovered} uncovered credits from previous operations require reconciliation. Please purchase credits to resolve.`,
+              { required: totalUncovered, available: account.balance, shortfall: totalUncovered }
             );
           }
 
+          // 4. Balance check
           if (account.balance < input.estimatedCredits) {
-            throw new BadRequestError(
-              `Insufficient credit balance. Required: ${input.estimatedCredits}, Available: ${account.balance}.`
+            throw new PaymentRequiredError(
+              `Insufficient credit balance. Required: ${input.estimatedCredits}, Available: ${account.balance}.`,
+              {
+                required: input.estimatedCredits,
+                available: account.balance,
+                shortfall: input.estimatedCredits - account.balance,
+              }
             );
           }
 
+          // 5. Mutate
           const newBalance = account.balance - input.estimatedCredits;
           const newReserved = account.reserved + input.estimatedCredits;
 
@@ -104,14 +171,20 @@ export class CreditService {
 
   /**
    * Commits actual credit consumption against an OPEN reservation.
-   * Debits the actual consumed credits, returns any unused reservation,
-   * handles exceptional overage, and maintains the ledger invariant SUM(ledger) = balance + reserved.
+   * Debits the actual consumed credits, returns any unused reservation.
+   *
+   * Three-case overconsumption logic:
+   * 1. actual <= estimated: refund unused portion.
+   * 2. actual > estimated, overage covered by available balance: debit extra.
+   * 3. actual > estimated, overage NOT fully covered: collect what's available,
+   *    record the uncovered amount, set status to NEEDS_RECONCILIATION.
    */
   async commit(input: CommitCreditInput): Promise<CreditReservationView> {
     validateNonNegativeInteger(input.actualCredits, "actualCredits");
 
     return this.repository.prisma.$transaction(
       async (tx) => {
+        // Wallet-first locking order
         const account = await this.repository.getAccountForUpdate(tx, input.organizationId);
         if (!account) throw new NotFoundError("Credit account not found.");
 
@@ -128,45 +201,66 @@ export class CreditService {
           );
         }
 
+        // Cross-tenant guard
+        if (reservation.organizationId !== input.organizationId) {
+          throw new ConflictError("Reservation does not belong to this organization.");
+        }
+
         let newBalance = account.balance;
         const newReserved = account.reserved - reservation.estimated;
-        let isFrozen = account.isFrozen;
-        let frozenAt = account.frozenAt;
+        let finalStatus: "CAPTURED" | "NEEDS_RECONCILIATION" = "CAPTURED";
+        let uncovered = 0;
+        let collectedCredits = input.actualCredits;
+
+        // Negative-reserved invariant guard
+        if (newReserved < 0) {
+          logger.error(
+            { organizationId: input.organizationId, reserved: account.reserved, estimated: reservation.estimated },
+            "Invariant violation: reserved would go negative on commit"
+          );
+        }
 
         if (input.actualCredits <= reservation.estimated) {
-          // Under-consumption or exact match: refund unused reservation
+          // Case 1: Under-consumption or exact match — refund unused reservation
           const unused = reservation.estimated - input.actualCredits;
           newBalance += unused;
         } else {
-          // Exceptional overage: debit extra amount from available balance
+          // Overage scenario
           const overage = input.actualCredits - reservation.estimated;
-          newBalance -= overage;
-          if (newBalance < 0 && !isFrozen) {
-            isFrozen = true;
-            frozenAt = new Date();
+
+          if (overage <= account.balance) {
+            // Case 2: Overage fully covered by available balance
+            newBalance -= overage;
+          } else {
+            // Case 3: Overage exceeds available balance — NEEDS_RECONCILIATION
+            const collected = account.balance; // take everything available
+            uncovered = overage - collected;
+            newBalance = 0; // drain to zero, never negative
+            collectedCredits = reservation.estimated + collected;
+            finalStatus = "NEEDS_RECONCILIATION";
+
             logger.warn(
-              { organizationId: input.organizationId, balance: newBalance, overage },
-              "Credit account balance became negative; account frozen."
+              { organizationId: input.organizationId, overage, collected, uncovered },
+              "Overconsumption exceeds available balance. Reservation set to NEEDS_RECONCILIATION."
             );
           }
         }
 
         await this.repository.updateAccount(tx, input.organizationId, {
           balance: newBalance,
-          reserved: newReserved,
-          isFrozen,
-          frozenAt,
+          reserved: Math.max(newReserved, 0),
         });
 
         const updatedReservation = await this.repository.updateReservation(tx, reservation.id, {
-          status: "CAPTURED",
-          captured: input.actualCredits,
+          status: finalStatus,
+          captured: collectedCredits,
+          uncovered,
         });
 
         await this.repository.appendLedger(tx, {
           organizationId: input.organizationId,
           kind: "COMMIT",
-          amount: -input.actualCredits,
+          amount: -collectedCredits,
           balanceAfter: newBalance,
           reason: input.reason,
           reservationId: reservation.id,
@@ -185,6 +279,7 @@ export class CreditService {
   async release(input: ReleaseCreditInput): Promise<CreditReservationView> {
     return this.repository.prisma.$transaction(
       async (tx) => {
+        // Wallet-first locking order
         const account = await this.repository.getAccountForUpdate(tx, input.organizationId);
         if (!account) throw new NotFoundError("Credit account not found.");
 
@@ -201,12 +296,25 @@ export class CreditService {
           );
         }
 
+        // Cross-tenant guard
+        if (reservation.organizationId !== input.organizationId) {
+          throw new ConflictError("Reservation does not belong to this organization.");
+        }
+
         const newBalance = account.balance + reservation.estimated;
         const newReserved = account.reserved - reservation.estimated;
 
+        // Negative-reserved invariant guard
+        if (newReserved < 0) {
+          logger.error(
+            { organizationId: input.organizationId, reserved: account.reserved, estimated: reservation.estimated },
+            "Invariant violation: reserved would go negative on release"
+          );
+        }
+
         await this.repository.updateAccount(tx, input.organizationId, {
           balance: newBalance,
-          reserved: newReserved,
+          reserved: Math.max(newReserved, 0),
         });
 
         const updated = await this.repository.updateReservation(tx, reservation.id, {
@@ -230,50 +338,175 @@ export class CreditService {
 
   /**
    * Grants credits (admin bonus or package purchase) to an organization.
-   * Unfreezes account automatically if balance becomes non-negative.
+   * Settles outstanding NEEDS_RECONCILIATION reservations in FIFO order
+   * before making the remaining credits available.
    */
   async grant(input: GrantCreditInput): Promise<CreditAccountView> {
     validatePositiveInteger(input.amount, "amount");
 
     return this.repository.prisma.$transaction(
       async (tx) => {
+        // Wallet-first locking order
         const account = await this.repository.getAccountForUpdate(tx, input.organizationId);
         if (!account) throw new NotFoundError("Credit account not found.");
 
-        const newBalance = account.balance + input.amount;
+        let remainingGrant = input.amount;
+        let currentBalance = account.balance;
         const newLifetimeGranted = account.lifetimeGranted + input.amount;
-        let isFrozen = account.isFrozen;
-        let frozenAt = account.frozenAt;
 
-        if (isFrozen && newBalance >= 0) {
-          isFrozen = false;
-          frozenAt = null;
-          logger.info(
-            { organizationId: input.organizationId, newBalance },
-            "Credit account restored to positive balance; unfrozen."
-          );
-        }
-
-        const updated = await this.repository.updateAccount(tx, input.organizationId, {
-          balance: newBalance,
-          lifetimeGranted: newLifetimeGranted,
-          isFrozen,
-          frozenAt,
-        });
+        // Record the grant ledger entry first (the grant itself)
+        currentBalance += input.amount;
 
         await this.repository.appendLedger(tx, {
           organizationId: input.organizationId,
           kind: input.isPurchase ? "PURCHASE" : "GRANT",
           amount: input.amount,
-          balanceAfter: newBalance,
+          balanceAfter: currentBalance,
           reason: input.reason,
           paymentId: input.paymentId ?? null,
+        });
+
+        // FIFO reconciliation: settle uncovered amounts from oldest first
+        const reconReservations = await this.repository.findNeedsReconciliationReservations(
+          tx,
+          input.organizationId
+        );
+
+        for (const res of reconReservations) {
+          if (remainingGrant <= 0) break;
+
+          const settle = Math.min(remainingGrant, res.uncovered);
+          remainingGrant -= settle;
+          currentBalance -= settle;
+
+          const newUncovered = res.uncovered - settle;
+          const newCaptured = res.captured + settle;
+          const newStatus = newUncovered === 0 ? "CAPTURED" as const : "NEEDS_RECONCILIATION" as const;
+
+          await this.repository.updateReservation(tx, res.id, {
+            status: newStatus,
+            captured: newCaptured,
+            uncovered: newUncovered,
+          });
+
+          await this.repository.appendLedger(tx, {
+            organizationId: input.organizationId,
+            kind: "ADJUST",
+            amount: -settle,
+            balanceAfter: currentBalance,
+            reason: `Reconciliation: settled ${settle} uncovered credits for reservation ${res.id}`,
+            reservationId: res.id,
+          });
+
+          logger.info(
+            { reservationId: res.id, settled: settle, remainingUncovered: newUncovered },
+            "Grant-based reconciliation: settled uncovered credits"
+          );
+        }
+
+        const updated = await this.repository.updateAccount(tx, input.organizationId, {
+          balance: currentBalance,
+          lifetimeGranted: newLifetimeGranted,
         });
 
         return updated;
       },
       { timeout: 10000 }
     );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Stage Settlement (called from pipeline workers)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Settles Stage 1 reservation inside an existing database transaction client.
+   * Guarantees atomic campaign completion and credit settlement.
+   * Uses the same three-case overconsumption logic as commit().
+   */
+  async settleStage1InTx(
+    tx: Prisma.TransactionClient,
+    params: {
+      organizationId: string;
+      campaignId: string;
+      runId: string;
+    }
+  ): Promise<CreditReservationView | null> {
+    const reservation = await tx.creditReservation.findFirst({
+      where: {
+        organizationId: params.organizationId,
+        campaignId: params.campaignId,
+        runId: params.runId,
+        status: "OPEN",
+      },
+    });
+
+    if (!reservation) {
+      return null;
+    }
+
+    // Wallet-first locking — acquire FOR UPDATE on account first
+    const account = await this.repository.getAccountForUpdate(tx, params.organizationId);
+    if (!account) return null;
+
+    const usage = await this.repository.getUsageCountsForRun(tx, params.organizationId, params.runId);
+    const actualCredits =
+      usage.mapsCount * CREDIT_RATES.MAPS_RECORD +
+      usage.crawlPageCount * CREDIT_RATES.WEBSITE_PAGE +
+      usage.psiRunCount * CREDIT_RATES.LIGHTHOUSE_RUN;
+
+    let newBalance = account.balance;
+    const newReserved = account.reserved - reservation.estimated;
+    let finalStatus: "CAPTURED" | "NEEDS_RECONCILIATION" = "CAPTURED";
+    let uncovered = 0;
+    let collectedCredits = actualCredits;
+
+    if (actualCredits <= reservation.estimated) {
+      // Under-consumption or exact: refund unused portion
+      const unused = reservation.estimated - actualCredits;
+      newBalance += unused;
+    } else {
+      const overage = actualCredits - reservation.estimated;
+
+      if (overage <= account.balance) {
+        // Overage fully covered
+        newBalance -= overage;
+      } else {
+        // Overage exceeds available — NEEDS_RECONCILIATION
+        const collected = account.balance;
+        uncovered = overage - collected;
+        newBalance = 0;
+        collectedCredits = reservation.estimated + collected;
+        finalStatus = "NEEDS_RECONCILIATION";
+
+        logger.warn(
+          { organizationId: params.organizationId, overage, collected, uncovered },
+          "Stage 1 settlement: overconsumption exceeds balance. NEEDS_RECONCILIATION."
+        );
+      }
+    }
+
+    await this.repository.updateAccount(tx, params.organizationId, {
+      balance: newBalance,
+      reserved: Math.max(newReserved, 0),
+    });
+
+    const updatedReservation = await this.repository.updateReservation(tx, reservation.id, {
+      status: finalStatus,
+      captured: collectedCredits,
+      uncovered,
+    });
+
+    await this.repository.appendLedger(tx, {
+      organizationId: params.organizationId,
+      kind: "COMMIT",
+      amount: -collectedCredits,
+      balanceAfter: newBalance,
+      reason: `Stage 1 settlement for campaign ${params.campaignId} run ${params.runId} (${usage.mapsCount} maps, ${usage.crawlPageCount} crawl pages, ${usage.psiRunCount} PSI runs)`,
+      reservationId: reservation.id,
+    });
+
+    return updatedReservation;
   }
 
   /**
@@ -313,12 +546,16 @@ export class CreditService {
     });
 
     const refundedCredits = Math.max(0, reservation.estimated - actualCredits);
+    const needsReconciliation = committed.status === "NEEDS_RECONCILIATION";
 
     return {
       reservation: committed,
       actualCredits,
       breakdown: usage,
       refundedCredits,
+      collectedCredits: committed.captured,
+      uncoveredCredits: committed.uncovered,
+      needsReconciliation,
     };
   }
 
@@ -438,7 +675,15 @@ export class CreditService {
           "Stale sweeper: recovered abandoned reservation."
         );
       } catch (err) {
-        logger.error({ err, reservationId: res.id }, "Failed to recover stale reservation");
+        // ConflictError means the reservation was settled concurrently — safe to ignore
+        if (err instanceof ConflictError) {
+          logger.info(
+            { reservationId: res.id },
+            "Stale sweeper: reservation settled concurrently; skipping."
+          );
+        } else {
+          logger.error({ err, reservationId: res.id }, "Failed to recover stale reservation");
+        }
       }
     }
 

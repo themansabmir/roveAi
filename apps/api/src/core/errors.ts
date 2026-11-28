@@ -52,6 +52,15 @@ export class ConflictError extends HttpError {
   }
 }
 
+export class PaymentRequiredError extends HttpError {
+  constructor(
+    message = "Payment required: Insufficient credits",
+    details?: unknown
+  ) {
+    super(402, "PAYMENT_REQUIRED", message, details);
+  }
+}
+
 export class InternalServerError extends HttpError {
   constructor(message = "Internal server error") {
     super(500, "INTERNAL_ERROR", message);
