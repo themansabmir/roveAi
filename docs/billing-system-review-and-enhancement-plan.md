@@ -211,16 +211,20 @@ flowchart TD
   - `apps/api/src/features/campaigns/campaign.service.ts`
   - `docs/phase-c-discovery-quota.md`
 
-### Phase D: Individual Lead-Level Stage 2 Settlement
+### Phase D: Individual Lead-Level Stage 2 Settlement (Completed)
 - **Goals:**
   - Track brief generation reservations and settlements on an individual lead basis (`CreditReservationItem`).
-  - Settle 5 credits for successful briefs; atomically release 5 credits for failed briefs.
-- **Files to Modify/Create:**
-  - Add `CreditReservationItem` model via safe forward migration.
-  - Modify `apps/api/src/features/audits/InterpretService.ts`
-  - Update `CreditService.ts` with `settleReservationItem()` and `releaseReservationItem()`.
-- **Acceptance Criteria:**
-  - In a batch of 10 leads where 8 succeed and 2 fail: 40 credits are permanently deducted, 10 credits are returned to available balance, and zero duplicate charges occur on retries.
+  - Settle 5 credits for successful briefs; atomically release 5 credits for failed or cancelled briefs immediately without waiting for batch completion.
+- **Files Modified/Created:**
+  - `apps/api/prisma/schema.prisma` (`CreditReservationItemStatus`, `CreditReservationItem`)
+  - `apps/api/prisma/migrations/20261128223000_phase_d_reservation_items/migration.sql`
+  - `apps/api/src/features/billing/credit.types.ts`
+  - `apps/api/src/features/billing/credit.repository.ts`
+  - `apps/api/src/features/billing/credit.service.ts` (`settleStage2Item`, `releaseStage2Item`, item-aware `recoverStaleReservations`)
+  - `apps/api/src/features/campaigns/lead.service.ts`
+  - `apps/api/src/features/audits/interpret.service.ts`
+  - `apps/api/src/features/billing/credit.service.test.ts`
+  - `docs/phase-d-lead-level-settlement.md`
 
 ### Phase E: Dashboard Billing Experience & Frontend Integration (Completed)
 - **Goals:**
