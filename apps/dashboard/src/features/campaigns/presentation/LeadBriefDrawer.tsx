@@ -1,20 +1,29 @@
 import { useState } from "react"
 import { useParams } from "react-router-dom"
+import { toast } from "sonner"
 import {
   Check,
   Copy,
   ExternalLink,
   Gauge,
   Sparkles,
+  Play,
   AlertTriangle,
   Layers,
   Globe,
   FileText,
   Tag as TagIcon,
   Save,
+  History,
+  Info,
 } from "lucide-react"
 import { useAuth } from "@/features/auth/application/useAuth"
-import { useGenerateLeadBrief, useUpdateLead } from "@/features/campaigns/application/useCampaigns"
+import {
+  useGenerateBriefs,
+  useSelectiveAudit,
+  useUpdateLead,
+} from "@/features/campaigns/application/useCampaigns"
+import { getLeadActivity, type LeadActivityLogItem } from "@/features/campaigns/infrastructure/campaignApi"
 import type { ProspectStatus } from "@/features/campaigns/domain/campaign"
 import {
   Sheet,
@@ -52,13 +61,15 @@ export function LeadBriefDrawer({
   const { me } = useAuth()
   const organizationId = me?.organization?.id ?? ""
   const updateMutation = useUpdateLead(organizationId, campaignId ?? "")
-  const generateBriefMutation = useGenerateLeadBrief(organizationId, campaignId ?? "")
+  const auditMutation = useSelectiveAudit(organizationId, campaignId ?? "")
+  const briefMutation = useGenerateBriefs(organizationId, campaignId ?? "")
 
   const [copiedEmail, setCopiedEmail] = useState(false)
   const [copiedScript, setCopiedScript] = useState(false)
-  const [notesDraft, setNotesDraft] = useState<{ leadId: string; text: string } | null>(null)
-  const [notesSavedLeadId, setNotesSavedLeadId] = useState<string | null>(null)
-  const [preflightOpen, setPreflightOpen] = useState(false)
+  const [notesText, setNotesText] = useState("")
+  const [notesSaved, setNotesSaved] = useState(false)
+  const [activities, setActivities] = useState<LeadActivityLogItem[]>([])
+  const [loadingActivity, setLoadingActivity] = useState(false)
 
   const notesText = lead && notesDraft?.leadId === lead.id ? notesDraft.text : (lead?.notes ?? "")
   const notesSaved = Boolean(lead && notesSavedLeadId === lead.id)
@@ -67,6 +78,15 @@ export function LeadBriefDrawer({
     if (!lead) return
     await generateBriefMutation.mutateAsync({ leadId: lead.id })
   }
+
+  useEffect(() => {
+    if (!open || !lead || !organizationId || !campaignId) return
+    setLoadingActivity(true)
+    getLeadActivity(organizationId, campaignId, lead.id)
+      .then(setActivities)
+      .catch(() => setActivities([]))
+      .finally(() => setLoadingActivity(false))
+  }, [open, lead?.id, organizationId, campaignId])
 
   const score = lead ? (lead.opportunityScore ?? heuristicScore(lead)) : null
   const perfAudit = lead?.audits?.find((a) => a.module === "PERFORMANCE")
@@ -125,23 +145,74 @@ export function LeadBriefDrawer({
                   <ToneBadge tone={scoreTone(score)}>
                     {score == null ? "—" : `${score} / 100`}
                   </ToneBadge>
-                  <p className="mt-1 text-[11px] text-muted-foreground">
-                    {lead.opportunityScore != null ? "commercial opportunity" : "opportunity (heuristic)"}
+                  <p className="mt-1 text-[11px] text-muted-foreground font-medium">
+                    {lead.scoreBreakdown?.priorityRank != null ? "Priority Rank" : "Estimated Rank"}
                   </p>
                 </div>
               </div>
             </SheetHeader>
 
+            {/* Decomposed Lead Score (3D) & Disclaimer */}
+            {lead.scoreBreakdown && (
+              <div className="mt-4 rounded-lg border bg-muted/30 p-3 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                    Decomposed Lead Score
+                  </span>
+                  {lead.scoreBreakdown.evidenceFreshness && (
+                    <Badge
+                      variant={lead.scoreBreakdown.evidenceFreshness === "FRESH" ? "outline" : "secondary"}
+                      className="text-[10px] uppercase font-mono px-1.5 py-0"
+                    >
+                      {lead.scoreBreakdown.evidenceFreshness}
+                    </Badge>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-3 gap-2 text-center">
+                  <div className="rounded border bg-background/80 p-2">
+                    <span className="text-[10px] text-muted-foreground uppercase font-medium block">Gap Index</span>
+                    <span className="text-sm font-bold text-amber-600 dark:text-amber-400">
+                      {lead.scoreBreakdown.gapIndex != null ? `${lead.scoreBreakdown.gapIndex}/100` : "—"}
+                    </span>
+                  </div>
+                  <div className="rounded border bg-background/80 p-2">
+                    <span className="text-[10px] text-muted-foreground uppercase font-medium block">Agency Fit</span>
+                    <span className="text-sm font-bold text-sky-600 dark:text-sky-400">
+                      {lead.scoreBreakdown.agencyFitScore != null ? `${lead.scoreBreakdown.agencyFitScore}/100` : "—"}
+                    </span>
+                  </div>
+                  <div className="rounded border bg-background/80 p-2">
+                    <span className="text-[10px] text-muted-foreground uppercase font-medium block">Viability</span>
+                    <span className="text-sm font-bold text-emerald-600 dark:text-emerald-400">
+                      {lead.scoreBreakdown.commercialViability != null ? `${lead.scoreBreakdown.commercialViability}/100` : "—"}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="flex items-start gap-1.5 pt-0.5 text-[11px] text-muted-foreground/80 leading-normal">
+                  <Info className="size-3.5 shrink-0 mt-0.5 text-muted-foreground" />
+                  <span>
+                    {lead.scoreBreakdown.disclaimer ||
+                      "Gap Index reflects technical deficiencies and potential service need. It is NOT a predictive probability of purchase."}
+                  </span>
+                </div>
+              </div>
+            )}
+
             <Tabs defaultValue="brief" className="mt-6 w-full">
-              <TabsList className="grid w-full grid-cols-3">
+              <TabsList className="grid w-full grid-cols-4">
                 <TabsTrigger value="brief" className="gap-1.5">
-                  <Sparkles className="size-3.5" /> Opportunity Brief
+                  <Sparkles className="size-3.5" /> Brief
                 </TabsTrigger>
                 <TabsTrigger value="findings" className="gap-1.5">
-                  <Gauge className="size-3.5" /> Audit Findings
+                  <Gauge className="size-3.5" /> Findings
                 </TabsTrigger>
                 <TabsTrigger value="notes" className="gap-1.5">
-                  <FileText className="size-3.5" /> Notes & Context
+                  <FileText className="size-3.5" /> Notes
+                </TabsTrigger>
+                <TabsTrigger value="activity" className="gap-1.5">
+                  <History className="size-3.5" /> Activity
                 </TabsTrigger>
               </TabsList>
 
@@ -262,36 +333,90 @@ export function LeadBriefDrawer({
                       </Card>
                     )}
                   </>
-                ) : lead.auditStatus === "COMPLETED" && lead.aiStatus !== "PENDING" ? (
-                  <Card className="border-dashed border-primary/40 bg-primary/5">
+                ) : lead.auditStatus === "NOT_AUDITED" ? (
+                  <Card>
                     <CardHeader>
                       <div className="flex items-center justify-between">
-                        <div className="flex items-center gap-2">
-                          <Sparkles className="size-4 text-primary" />
-                          <CardTitle className="text-base font-semibold">AI Opportunity Brief Not Generated</CardTitle>
-                        </div>
-                        <Badge variant="outline" className="border-primary/40 text-primary">
-                          Audit Completed
-                        </Badge>
+                        <CardTitle className="text-sm">Prospect Not Audited</CardTitle>
+                        <Badge variant="outline">Discovered only</Badge>
                       </div>
                       <CardDescription className="text-xs">
-                        Deterministic website audit and performance metrics are ready. Generate a tailored sales opportunity brief on demand.
+                        This business was discovered via Google Maps. Run website crawl and PageSpeed audits to inspect Core Web Vitals, metadata, and tech stack.
                       </CardDescription>
                     </CardHeader>
-                    <CardContent className="space-y-4">
-                      <p className="text-sm text-muted-foreground leading-relaxed">
-                        Synthesizing an AI brief produces customized headline opportunities, strategic outreach angles, cold email copy, and SDR call scripts based on this business's specific audit findings.
-                      </p>
-                      <div className="flex items-center gap-3 pt-1">
+                    <CardContent className="space-y-3">
+                      <div className="flex flex-wrap gap-2">
                         <Button
-                          onClick={() => setPreflightOpen(true)}
-                          disabled={generateBriefMutation.isPending}
-                          className="gap-2 font-medium"
+                          size="sm"
+                          disabled={auditMutation.isPending}
+                          onClick={() =>
+                            auditMutation.mutate({
+                              leadIds: [lead.id],
+                              tools: ["CRAWL", "PERFORMANCE"],
+                              generateAiBrief: false,
+                            })
+                          }
+                          className="gap-1.5 font-semibold"
                         >
-                          <Sparkles className="size-4" />
-                          {generateBriefMutation.isPending ? "Queuing Brief..." : "Generate AI Brief"}
+                          <Play className="size-3.5 fill-current" />
+                          {auditMutation.isPending ? "Starting Audit..." : "Run Technical Audit (3 RU)"}
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          disabled={auditMutation.isPending}
+                          onClick={() =>
+                            auditMutation.mutate({
+                              leadIds: [lead.id],
+                              tools: ["CRAWL", "PERFORMANCE"],
+                              generateAiBrief: true,
+                            })
+                          }
+                          className="gap-1.5 font-semibold"
+                        >
+                          <Sparkles className="size-3.5" />
+                          Audit + Generate Brief (8 RU)
                         </Button>
                       </div>
+                    </CardContent>
+                  </Card>
+                ) : lead.aiStatus === "NOT_REQUESTED" ? (
+                  <Card>
+                    <CardHeader>
+                      <div className="flex items-center justify-between">
+                        <CardTitle className="text-sm">Generate AI Opportunity Brief</CardTitle>
+                        <Badge variant="secondary">Audited & Ready</Badge>
+                      </div>
+                      <CardDescription className="text-xs">
+                        Technical audit data is ready. Synthesize a customized sales pitch, value proposition headline, outreach angles, cold email draft, and phone script.
+                      </CardDescription>
+                    </CardHeader>
+                    <CardContent className="space-y-3">
+                      <Button
+                        size="sm"
+                        disabled={briefMutation.isPending}
+                        onClick={() =>
+                          briefMutation.mutate(
+                            { leadIds: [lead.id] },
+                            {
+                              onSuccess: (result) => {
+                                if (result.queuedCount === 0) {
+                                  toast.warning(result.message || "0 briefs queued: Prospect is not eligible.")
+                                } else {
+                                  toast.success("Queued AI sales brief synthesis.")
+                                }
+                              },
+                              onError: (err) => {
+                                toast.error(err instanceof Error ? err.message : "Failed to queue brief")
+                              },
+                            }
+                          )
+                        }
+                        className="gap-1.5 font-semibold"
+                      >
+                        <Sparkles className="size-3.5" />
+                        {briefMutation.isPending ? "Queuing Brief..." : "Generate AI Sales Brief (5 RU)"}
+                      </Button>
                     </CardContent>
                   </Card>
                 ) : (
@@ -585,6 +710,47 @@ export function LeadBriefDrawer({
                         ))
                       )}
                     </div>
+                  </CardContent>
+                </Card>
+              </TabsContent>
+
+              {/* ─── TAB 4: ACTIVITY HISTORY ──────────────────────────── */}
+              <TabsContent value="activity" className="mt-4 space-y-3">
+                <Card>
+                  <CardHeader className="pb-3">
+                    <CardTitle className="text-sm font-semibold flex items-center gap-1.5">
+                      <History className="size-3.5 text-muted-foreground" />
+                      Prospect Activity Trail
+                    </CardTitle>
+                    <CardDescription className="text-xs">
+                      Immutable audit history of status updates, notes, and tags
+                    </CardDescription>
+                  </CardHeader>
+                  <CardContent className="space-y-3">
+                    {loadingActivity ? (
+                      <p className="text-xs text-muted-foreground py-4 text-center">Loading activity trail...</p>
+                    ) : activities.length === 0 ? (
+                      <p className="text-xs text-muted-foreground py-4 text-center">No recorded activity yet.</p>
+                    ) : (
+                      <div className="relative pl-4 space-y-3 before:absolute before:left-1 before:top-2 before:bottom-2 before:w-0.5 before:bg-border">
+                        {activities.map((act) => (
+                          <div key={act.id} className="relative text-xs">
+                            <div className="absolute -left-4 top-1 size-2 rounded-full bg-primary" />
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-semibold text-foreground">
+                                {act.action.replace(/_/g, " ")}
+                              </span>
+                              <span className="text-[10px] text-muted-foreground font-mono">
+                                {new Date(act.createdAt).toLocaleString()}
+                              </span>
+                            </div>
+                            <p className="text-muted-foreground text-[11px] mt-0.5">
+                              {act.userName ? `by ${act.userName}` : "by system"}
+                            </p>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </CardContent>
                 </Card>
               </TabsContent>

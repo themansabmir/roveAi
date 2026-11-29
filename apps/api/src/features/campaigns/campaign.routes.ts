@@ -4,30 +4,42 @@ import { requireOrgAccess } from "../../middleware/rbac";
 import { requireAuth } from "../../middleware/session";
 import { validate } from "../../middleware/validate";
 import { IQueueService } from "@plugins/queue/queue.types";
-import { JobDispatcher } from "@features/jobs/job-dispatcher";
+import { loadConfig } from "../../core/config";
+import { AuditScheduler } from "../audits/audit-scheduler";
 import { CampaignController } from "./campaign.controller";
 import { CampaignRepository } from "./campaign.repository";
 import { createCampaignSchema } from "./campaign.schemas";
+import { createMutationRateLimiter } from "../../middleware/rate-limiter";
 import { CampaignService } from "./campaign.service";
 import { LeadController } from "./lead.controller";
 import { LeadService } from "./lead.service";
 
-export function campaignsRouter(deps: { prisma: PrismaClient; queue: IQueueService }): Router {
+export function campaignsRouter(deps: {
+  prisma: PrismaClient;
+  queue: IQueueService;
+  crawlMaxPages?: number;
+}): Router {
   const repo = new CampaignRepository(deps.prisma);
   const campaignService = new CampaignService(repo, deps.queue);
   const campaignController = new CampaignController(campaignService);
-  const dispatcher = new JobDispatcher(deps.prisma, deps.queue);
-  const leadService = new LeadService(repo);
-  const leadController = new LeadController(leadService, dispatcher);
+  const auditScheduler = new AuditScheduler(
+    deps.prisma,
+    deps.queue,
+    deps.crawlMaxPages ?? loadConfig().CRAWL_MAX_PAGES
+  );
+  const leadService = new LeadService(repo, auditScheduler);
+  const leadController = new LeadController(leadService);
 
   const router = Router({ mergeParams: true });
   router.use(requireAuth(), requireOrgAccess());
+
+  const mutationLimiter = createMutationRateLimiter();
 
   // Campaign routes
   router.get("/", campaignController.list);
   router.post("/", validate(createCampaignSchema), campaignController.create);
   router.get("/:campaignId", campaignController.get);
-  router.post("/:campaignId/run", campaignController.run);
+  router.post("/:campaignId/run", mutationLimiter, campaignController.run);
   router.post("/:campaignId/cancel", campaignController.cancel);
 
   // Prospect workspace: Leads endpoints
@@ -35,8 +47,13 @@ export function campaignsRouter(deps: { prisma: PrismaClient; queue: IQueueServi
   router.post("/:campaignId/leads/brief", leadController.generateBriefs);
   router.post("/:campaignId/leads/:leadId/brief", leadController.generateSingleBrief);
   router.get("/:campaignId/leads/:leadId", leadController.getLead);
+  router.get("/:campaignId/leads/:leadId/activity", leadController.getLeadActivity);
   router.patch("/:campaignId/leads/:leadId", leadController.updateLead);
   router.post("/:campaignId/leads/bulk", leadController.bulkLeads);
+  router.post("/:campaignId/leads/audit", mutationLimiter, leadController.auditLeads);
+  router.post("/:campaignId/leads/audit-batch", mutationLimiter, leadController.auditLeads);
+  router.post("/:campaignId/leads/generate-briefs", mutationLimiter, leadController.generateBriefs);
+  router.get("/:campaignId/audit-batches", leadController.listAuditBatches);
   router.get("/:campaignId/export", leadController.exportCsv);
   router.get("/:campaignId/leads/export.csv", leadController.exportCsv);
 

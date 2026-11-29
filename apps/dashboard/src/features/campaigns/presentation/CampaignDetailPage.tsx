@@ -1,15 +1,18 @@
 import { useMemo, useState } from "react"
 import { Link, useParams } from "react-router-dom"
-import { ArrowLeft, ChevronDown, Download } from "lucide-react"
+import { ArrowLeft, Download } from "lucide-react"
+import { toast } from "sonner"
 import { getErrorMessage } from "@/features/auth/domain/auth-error"
 import { useAuth } from "@/features/auth/application/useAuth"
 import {
+  useAuditBatches,
   useBulkUpdateLeads,
   useCampaign,
   useCancelCampaign,
   useDownloadCsv,
-  useGenerateBulkBriefs,
+  useGenerateBriefs,
   useRunCampaign,
+  useSelectiveAudit,
   useTags,
   useUpdateLead,
 } from "@/features/campaigns/application/useCampaigns"
@@ -38,10 +41,7 @@ import {
 } from "@/features/campaigns/presentation/ProspectFilters"
 import { ProspectTable } from "@/features/campaigns/presentation/ProspectTable"
 import { BulkActionBar } from "@/features/campaigns/presentation/BulkActionBar"
-import {
-  PreflightConfirmModal,
-  type PreflightModalTarget,
-} from "@/features/billing/presentation/PreflightConfirmModal"
+import { AuditConfigModal } from "@/features/campaigns/presentation/AuditConfigModal"
 
 export function CampaignDetailPage() {
   const { campaignId } = useParams()
@@ -53,10 +53,14 @@ export function CampaignDetailPage() {
 
   const updateLeadMutation = useUpdateLead(organizationId ?? "", campaignId ?? "")
   const bulkUpdateMutation = useBulkUpdateLeads(organizationId ?? "", campaignId ?? "")
+  const selectiveAuditMutation = useSelectiveAudit(organizationId ?? "", campaignId ?? "")
+  const generateBriefsMutation = useGenerateBriefs(organizationId ?? "", campaignId ?? "")
   const downloadCsvMutation = useDownloadCsv(organizationId ?? "", campaignId ?? "")
   const generateBulkBriefsMutation = useGenerateBulkBriefs(organizationId ?? "", campaignId ?? "")
   const tagsQuery = useTags(organizationId ?? "")
   const availableTags = tagsQuery.data ?? []
+  const batchesQuery = useAuditBatches(organizationId ?? "", campaignId ?? "")
+  const activeBatch = batchesQuery.data?.find((b) => b.status === "PROCESSING" || b.status === "PENDING")
 
   // Filter state
   const [filterState, setFilterState] = useState<ProspectFiltersState>({
@@ -68,7 +72,15 @@ export function CampaignDetailPage() {
 
   // Selection state for bulk operations
   const [selectedLeadIds, setSelectedLeadIds] = useState<Set<string>>(new Set())
-  const [preflightTarget, setPreflightTarget] = useState<PreflightModalTarget | null>(null)
+  const [auditModalOpen, setAuditModalOpen] = useState(false)
+
+  if (isLoading) {
+    return <Skeleton className="h-48 w-full" />
+  }
+
+  if (!organizationId || !campaignId) {
+    return <p className="text-sm text-muted-foreground">Choose a workspace first.</p>
+  }
 
   const data = campaign.data
   const allLeads = useMemo(() => data?.leads ?? [], [data?.leads])
@@ -107,6 +119,14 @@ export function CampaignDetailPage() {
       if (filterState.scoreFilter === "high" && score < 75) return false
       if (filterState.scoreFilter === "medium" && (score < 55 || score >= 75)) return false
       if (filterState.scoreFilter === "low" && score >= 55) return false
+
+      // Audit status filter
+      if (filterState.auditFilter && filterState.auditFilter !== "all") {
+        if (filterState.auditFilter === "audited" && lead.auditStatus !== "COMPLETED" && lead.auditStatus !== "PARTIALLY_COMPLETED") return false
+        if (filterState.auditFilter === "not_audited" && lead.auditStatus !== "NOT_AUDITED") return false
+        if (filterState.auditFilter === "queued" && lead.auditStatus !== "QUEUED" && lead.auditStatus !== "PENDING" && lead.auditStatus !== "RUNNING") return false
+        if (filterState.auditFilter === "failed" && lead.auditStatus !== "FAILED" && lead.auditStatus !== "UNREACHABLE" && lead.auditStatus !== "BLOCKED") return false
+      }
 
       // Tag filter
       if (filterState.selectedTagId) {
@@ -223,6 +243,65 @@ export function CampaignDetailPage() {
     }
   }
 
+  const handleOpenAuditModal = () => {
+    setAuditModalOpen(true)
+  }
+
+  const handleConfirmAudit = (opts: {
+    tools: ("CRAWL" | "PERFORMANCE")[]
+    generateAiBrief: boolean
+    topNCount?: number
+  }) => {
+    const idempotencyKey = typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : `audit_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`
+
+    selectiveAuditMutation.mutate(
+      {
+        leadIds: Array.from(selectedLeadIds),
+        tools: opts.tools,
+        generateAiBrief: opts.generateAiBrief,
+        topNBriefsCount: opts.topNCount,
+        idempotencyKey,
+      },
+      {
+        onSuccess: (result) => {
+          setAuditModalOpen(false)
+          setSelectedLeadIds(new Set())
+          if (result.scheduledLeads === 0) {
+            toast.warning(result.message || "0 leads scheduled: Selected prospects have no website or are already being audited.")
+          } else {
+            toast.success(result.message || `Scheduled technical audit for ${result.scheduledLeads} prospect(s).`)
+          }
+        },
+        onError: (err) => {
+          toast.error(err instanceof Error ? err.message : "Failed to start technical audit")
+        },
+      }
+    )
+  }
+
+  const handleBulkGenerateBriefs = () => {
+    generateBriefsMutation.mutate(
+      {
+        leadIds: Array.from(selectedLeadIds),
+      },
+      {
+        onSuccess: (result) => {
+          setSelectedLeadIds(new Set())
+          if (result.queuedCount === 0) {
+            toast.warning(result.message || "0 briefs queued: Selected prospects are not eligible.")
+          } else if (result.skipped && result.skipped.length > 0) {
+            toast.info(result.message || `Queued ${result.queuedCount} brief(s).`)
+          } else {
+            toast.success(result.message || `Queued AI sales brief synthesis for ${result.queuedCount} prospect(s).`)
+          }
+        },
+        onError: (err) => {
+          toast.error(err instanceof Error ? err.message : "Failed to generate AI briefs")
+        },
+      }
+    )
+  }
+
   // Single lead actions
   const handleSingleStatus = (leadId: string, newStatus: ProspectStatus) => {
     updateLeadMutation.mutate({
@@ -236,6 +315,48 @@ export function CampaignDetailPage() {
       leadId,
       payload: { saved: !currentSaved },
     })
+  }
+
+  const handleSingleAudit = (leadId: string) => {
+    selectiveAuditMutation.mutate(
+      {
+        leadIds: [leadId],
+        tools: ["CRAWL", "PERFORMANCE"],
+        generateAiBrief: false,
+      },
+      {
+        onSuccess: (result) => {
+          if (result.scheduledLeads === 0) {
+            toast.warning(result.message || "0 leads scheduled: Prospect has no website or is already being audited.")
+          } else {
+            toast.success("Technical audit started.")
+          }
+        },
+        onError: (err) => {
+          toast.error(err instanceof Error ? err.message : "Failed to start audit")
+        },
+      }
+    )
+  }
+
+  const handleSingleBrief = (leadId: string) => {
+    generateBriefsMutation.mutate(
+      {
+        leadIds: [leadId],
+      },
+      {
+        onSuccess: (result) => {
+          if (result.queuedCount === 0) {
+            toast.warning(result.message || "0 briefs queued: Prospect is not eligible.")
+          } else {
+            toast.success("AI sales brief synthesis queued.")
+          }
+        },
+        onError: (err) => {
+          toast.error(err instanceof Error ? err.message : "Failed to queue brief")
+        },
+      }
+    )
   }
 
   const handleSingleArchive = (leadId: string, currentArchived: boolean) => {
@@ -389,6 +510,23 @@ export function CampaignDetailPage() {
                 </div>
               </div>
 
+              {/* Active Audit Batch Banner */}
+              {activeBatch && (
+                <div className="flex items-center justify-between rounded-lg border border-primary/30 bg-primary/5 px-4 py-2.5 text-xs">
+                  <div className="flex items-center gap-2">
+                    <span className="size-2 rounded-full bg-primary animate-pulse" />
+                    <span className="font-semibold text-foreground">
+                      Audit Batch in Progress:
+                    </span>
+                    <span className="text-muted-foreground">
+                      Auditing {activeBatch.leadCount} prospects ({activeBatch.toolsRequested.join(", ")}
+                      {activeBatch.generateAiBrief ? " + AI Briefs" : ""})...
+                    </span>
+                  </div>
+                  <span className="text-[11px] font-mono text-primary font-semibold">Live diagnostics</span>
+                </div>
+              )}
+
               {/* Filters */}
               <ProspectFilters
                 state={filterState}
@@ -408,7 +546,9 @@ export function CampaignDetailPage() {
                 onToggleArchive={handleSingleArchive}
                 availableTags={availableTags}
                 onAddTagToLead={handleSingleAddTag}
-                isPending={updateLeadMutation.isPending}
+                onSingleAudit={handleSingleAudit}
+                onSingleBrief={handleSingleBrief}
+                isPending={updateLeadMutation.isPending || selectiveAuditMutation.isPending}
               />
 
               {/* Floating Bulk Action Bar */}
@@ -420,9 +560,23 @@ export function CampaignDetailPage() {
                 onToggleArchive={handleBulkArchive}
                 onAddTag={handleBulkAddTag}
                 onExportSelected={handleBulkExport}
-                onGenerateBriefs={handleBulkGenerateBriefs}
+                onRequestAudit={handleOpenAuditModal}
+                onRequestBriefs={handleBulkGenerateBriefs}
                 availableTags={availableTags}
-                isPending={bulkUpdateMutation.isPending || generateBulkBriefsMutation.isPending}
+                isPending={
+                  bulkUpdateMutation.isPending ||
+                  selectiveAuditMutation.isPending ||
+                  generateBriefsMutation.isPending
+                }
+              />
+
+              {/* Audit Configuration Modal */}
+              <AuditConfigModal
+                open={auditModalOpen}
+                onOpenChange={setAuditModalOpen}
+                selectedLeadCount={selectedLeadIds.size}
+                onConfirm={handleConfirmAudit}
+                isPending={selectiveAuditMutation.isPending}
               />
             </section>
           ) : !active ? (
