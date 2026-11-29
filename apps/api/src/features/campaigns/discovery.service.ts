@@ -110,13 +110,14 @@ export class DiscoveryService {
     }
 
     console.log(`[DiscoveryService.discover] 🏁 Discovery finished with ${saved}/${campaign.maxLeads} leads saved.`);
+    await this.repository.setJobStatus(jobId, "COMPLETED");
+    console.log(`[DiscoveryService.discover] ✨ DISCOVER Job ${jobId} status -> COMPLETED`);
+
     const status = await this.repository.campaignStatus(campaignId);
     if (status === "DISCOVERING") {
       console.log(`[DiscoveryService.discover] ✅ Discovery completed. Campaign ${campaignId} status -> COMPLETED (ready for prospect triage).`);
       await this.repository.setCampaignStatus(campaignId, "COMPLETED");
     }
-    await this.repository.setJobStatus(jobId, "COMPLETED");
-    console.log(`[DiscoveryService.discover] ✨ DISCOVER Job ${jobId} status -> COMPLETED`);
   }
 
   private async search(
@@ -162,6 +163,7 @@ export class DiscoveryService {
     return {
       organizationId: campaign.organizationId,
       campaignId: campaign.id,
+      runId,
       providerId,
       name,
       normalizedName: normalizeName(name),

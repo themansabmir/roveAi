@@ -123,7 +123,13 @@ export class PsiService {
       failureReason: null,
       findings: report.parsed.findings,
     });
-    await this.repository.recordLighthouseUsage(payload.organizationId, payload.campaignId);
+    await this.repository.recordLighthouseUsage(
+      payload.organizationId,
+      payload.campaignId,
+      payload.runId,
+      payload.leadId,
+      payload.jobId
+    );
     console.log(`[PsiService.execute] 📊 Recorded LIGHTHOUSE_RUN usage (+1)`);
   }
 

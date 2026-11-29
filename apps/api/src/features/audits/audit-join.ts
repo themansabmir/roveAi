@@ -1,6 +1,5 @@
 import { AuditModule, AuditStatus, Prisma, PrismaClient } from "@prisma/client";
 import { AuditJobPayload } from "@plugins/queue/queue.types";
-import { JobDispatcher } from "@features/jobs/job-dispatcher";
 import { JobPublisher } from "./audit-scheduler";
 import { campaignOutcome, leadAuditStatus, REQUIRED_MODULES } from "./join";
 import { computeLeadScoreBreakdown, persistLeadScore } from "./scoring/lead-scoring";
@@ -10,7 +9,17 @@ export async function publishIfReady(
   prisma: PrismaClient,
   queue: JobPublisher,
   payload: AuditJobPayload
+): Promise<void>;
+export async function publishIfReady(
+  prisma: PrismaClient,
+  payload: AuditJobPayload
+): Promise<void>;
+export async function publishIfReady(
+  prisma: PrismaClient,
+  queueOrPayload: JobPublisher | AuditJobPayload,
+  maybePayload?: AuditJobPayload
 ): Promise<void> {
+  const payload = (maybePayload ?? queueOrPayload) as AuditJobPayload;
   console.log(`[JoinBarrier.publishIfReady] 🔀 Evaluating lead completion for lead: ${payload.leadId} (jobId: ${payload.jobId})`);
   const { interpretJobId, interpretJobIds, completedReservations, settledLeadId } = await prisma.$transaction(async (tx) => {
     await tx.$queryRaw(

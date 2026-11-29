@@ -44,6 +44,8 @@ export function campaignsRouter(deps: {
 
   // Prospect workspace: Leads endpoints
   router.get("/:campaignId/leads", leadController.listLeads);
+  router.post("/:campaignId/leads/brief", leadController.generateBriefs);
+  router.post("/:campaignId/leads/:leadId/brief", leadController.generateSingleBrief);
   router.get("/:campaignId/leads/:leadId", leadController.getLead);
   router.get("/:campaignId/leads/:leadId/activity", leadController.getLeadActivity);
   router.patch("/:campaignId/leads/:leadId", leadController.updateLead);

@@ -20,7 +20,7 @@ export class CrawlService {
     private readonly storage: IObjectStorage,
     private readonly queue: JobPublisher,
     private readonly limits: { maxPages: number; jobTimeoutMs: number }
-  ) {}
+  ) { }
 
   async run(payload: AuditJobPayload, meta: { retrycount: number; retrylimit: number }): Promise<void> {
     console.log(`[CrawlService.run] 🕷️ Crawl job started for lead: ${payload.leadId} (${payload.url})`);
@@ -148,7 +148,14 @@ export class CrawlService {
     const snapshotId = await this.storeSnapshot(payload, homepage.finalUrl, homepage.httpStatus, hash, robotsBody ? "checked" : "unavailable", pages, documents);
     console.log(`[CrawlService.execute] 💾 Stored WebsiteSnapshot ID: ${snapshotId}`);
     await this.writeCompleted(payload, snapshotId, pages);
-    await this.repository.recordPageUsage(payload.organizationId, payload.campaignId, documents.length);
+    await this.repository.recordPageUsage(
+      payload.organizationId,
+      payload.campaignId,
+      documents.length,
+      payload.runId,
+      payload.leadId,
+      payload.jobId
+    );
     console.log(`[CrawlService.execute] 📊 Recorded WEBSITE_PAGE usage (+${documents.length})`);
   }
 

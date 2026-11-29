@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import type { CreateCampaignInput } from "@/features/campaigns/domain/campaign"
 import { isActiveRun } from "@/features/campaigns/domain/campaign"
+import { billingBalanceKey, billingLedgerKey } from "@/features/billing/application/useBilling"
 import {
   bulkUpdateLeads,
   cancelCampaign,
@@ -70,7 +71,11 @@ export function useRunCampaign(organizationId: string, campaignId: string) {
     mutationFn: () => runCampaign(organizationId, campaignId),
     onSuccess: async (campaign) => {
       queryClient.setQueryData(detailKey(organizationId, campaignId), campaign)
-      await queryClient.invalidateQueries({ queryKey: listKey(organizationId) })
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: listKey(organizationId) }),
+        queryClient.invalidateQueries({ queryKey: billingBalanceKey(organizationId) }),
+        queryClient.invalidateQueries({ queryKey: billingLedgerKey(organizationId) }),
+      ])
     },
   })
 }
@@ -81,7 +86,11 @@ export function useCancelCampaign(organizationId: string, campaignId: string) {
     mutationFn: () => cancelCampaign(organizationId, campaignId),
     onSuccess: async (campaign) => {
       queryClient.setQueryData(detailKey(organizationId, campaignId), campaign)
-      await queryClient.invalidateQueries({ queryKey: listKey(organizationId) })
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: listKey(organizationId) }),
+        queryClient.invalidateQueries({ queryKey: billingBalanceKey(organizationId) }),
+        queryClient.invalidateQueries({ queryKey: billingLedgerKey(organizationId) }),
+      ])
     },
   })
 }
@@ -141,7 +150,41 @@ export function useDeleteTag(organizationId: string) {
 
 export function useDownloadCsv(organizationId: string, campaignId: string) {
   return useMutation({
-    mutationFn: (leadIds?: string[]) => downloadCampaignCsv(organizationId, campaignId, leadIds),
+    mutationFn: (args?: string[] | { leadIds?: string[]; reportType?: "audit" | "briefs" | "full" }) => {
+      if (Array.isArray(args)) {
+        return downloadCampaignCsv(organizationId, campaignId, args)
+      }
+      return downloadCampaignCsv(organizationId, campaignId, args?.leadIds, args?.reportType)
+    },
+  })
+}
+
+export function useGenerateLeadBrief(organizationId: string, campaignId: string) {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: ({ leadId }: { leadId: string }) =>
+      generateLeadBrief(organizationId, campaignId, leadId),
+    onSuccess: async () => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: detailKey(organizationId, campaignId) }),
+        queryClient.invalidateQueries({ queryKey: billingBalanceKey(organizationId) }),
+        queryClient.invalidateQueries({ queryKey: billingLedgerKey(organizationId) }),
+      ])
+    },
+  })
+}
+
+export function useGenerateBulkBriefs(organizationId: string, campaignId: string) {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: (leadIds: string[]) => generateBulkBriefs(organizationId, campaignId, leadIds),
+    onSuccess: async () => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: detailKey(organizationId, campaignId) }),
+        queryClient.invalidateQueries({ queryKey: billingBalanceKey(organizationId) }),
+        queryClient.invalidateQueries({ queryKey: billingLedgerKey(organizationId) }),
+      ])
+    },
   })
 }
 

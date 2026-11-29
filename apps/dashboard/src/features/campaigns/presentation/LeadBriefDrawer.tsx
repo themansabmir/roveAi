@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react"
+import { useState } from "react"
 import { useParams } from "react-router-dom"
 import { toast } from "sonner"
 import {
@@ -46,6 +46,7 @@ import {
   websiteClassLabel,
 } from "@/features/campaigns/domain/campaign"
 import { ToneBadge } from "@/features/campaigns/presentation/ToneBadge"
+import { PreflightConfirmModal } from "@/features/billing/presentation/PreflightConfirmModal"
 
 export function LeadBriefDrawer({
   lead,
@@ -70,12 +71,13 @@ export function LeadBriefDrawer({
   const [activities, setActivities] = useState<LeadActivityLogItem[]>([])
   const [loadingActivity, setLoadingActivity] = useState(false)
 
-  useEffect(() => {
-    if (lead) {
-      setNotesText(lead.notes ?? "")
-      setNotesSaved(false)
-    }
-  }, [lead?.id, lead?.notes])
+  const notesText = lead && notesDraft?.leadId === lead.id ? notesDraft.text : (lead?.notes ?? "")
+  const notesSaved = Boolean(lead && notesSavedLeadId === lead.id)
+
+  const handleConfirmGenerateBrief = async () => {
+    if (!lead) return
+    await generateBriefMutation.mutateAsync({ leadId: lead.id })
+  }
 
   useEffect(() => {
     if (!open || !lead || !organizationId || !campaignId) return
@@ -88,8 +90,9 @@ export function LeadBriefDrawer({
 
   const score = lead ? (lead.opportunityScore ?? heuristicScore(lead)) : null
   const perfAudit = lead?.audits?.find((a) => a.module === "PERFORMANCE")
-  const perfMetrics = (perfAudit?.metrics as Record<string, any>) ?? null
-  const lcpSec = perfMetrics?.lcp_ms ? (perfMetrics.lcp_ms / 1000).toFixed(1) : null
+  const perfMetrics = (perfAudit?.metrics as Record<string, unknown>) ?? null
+  const lcpMs = typeof perfMetrics?.lcp_ms === "number" ? perfMetrics.lcp_ms : null
+  const lcpSec = lcpMs ? (lcpMs / 1000).toFixed(1) : null
   const clsVal = perfMetrics?.cls != null ? Number(perfMetrics.cls).toFixed(2) : null
   const techStack = (lead?.brief?.content?.metricsSummary?.techStack as string[]) ?? []
 
@@ -420,17 +423,23 @@ export function LeadBriefDrawer({
                   <Card>
                     <CardHeader>
                       <div className="flex items-center justify-between">
-                        <CardTitle className="text-sm">AI Brief in Progress</CardTitle>
+                        <CardTitle className="text-sm">
+                          {lead.aiStatus === "PENDING" && lead.auditStatus === "COMPLETED"
+                            ? "AI Brief in Progress"
+                            : "Auditing Website"}
+                        </CardTitle>
                         <Badge variant="outline">
-                          {lead.auditStatus === "COMPLETED" ? "Reasoning queued" : "Auditing site"}
+                          {lead.aiStatus === "PENDING" && lead.auditStatus === "COMPLETED"
+                            ? "Reasoning queued"
+                            : "Auditing site"}
                         </Badge>
                       </div>
                     </CardHeader>
                     <CardContent className="space-y-3">
                       <p className="text-sm text-muted-foreground">
-                        {lead.auditStatus === "COMPLETED"
-                          ? "The technical audits for this lead have completed. The Interpret Worker is currently synthesizing the structured sales opportunity brief."
-                          : "Audit modules (Google PageSpeed and website crawl) are running. Once finished, the AI opportunity brief with cold email draft and phone script will appear here."}
+                        {lead.aiStatus === "PENDING" && lead.auditStatus === "COMPLETED"
+                          ? "The technical audits for this lead have completed. The Interpret Worker is synthesizing the structured sales opportunity brief."
+                          : "Audit modules (Google PageSpeed and website crawl) are running. Once finished, you will be able to generate the AI opportunity brief."}
                       </p>
                       <div className="rounded-md border p-3 text-xs space-y-1.5 bg-muted/20">
                         <div className="flex justify-between">
@@ -439,7 +448,7 @@ export function LeadBriefDrawer({
                         </div>
                         <div className="flex justify-between">
                           <span className="text-muted-foreground">AI Reasoning Status:</span>
-                          <span className="font-medium">{lead.aiStatus || "PENDING"}</span>
+                          <span className="font-medium">{lead.aiStatus || "SKIPPED_GATE"}</span>
                         </div>
                       </div>
                     </CardContent>
@@ -626,8 +635,8 @@ export function LeadBriefDrawer({
                     <textarea
                       value={notesText}
                       onChange={(e) => {
-                        setNotesText(e.target.value)
-                        setNotesSaved(false)
+                        setNotesDraft({ leadId: lead.id, text: e.target.value })
+                        setNotesSavedLeadId(null)
                       }}
                       placeholder="Add personal sales notes, callback times, decision-maker names..."
                       rows={5}
@@ -666,8 +675,8 @@ export function LeadBriefDrawer({
                             },
                             {
                               onSuccess: () => {
-                                setNotesSaved(true)
-                                setTimeout(() => setNotesSaved(false), 2500)
+                                setNotesSavedLeadId(lead.id)
+                                setTimeout(() => setNotesSavedLeadId(null), 2500)
                               },
                             }
                           )
@@ -755,6 +764,21 @@ export function LeadBriefDrawer({
                 Approve &amp; Hand Off
               </Button>
             </div>
+
+            {organizationId && campaignId ? (
+              <PreflightConfirmModal
+                organizationId={organizationId}
+                target={{
+                  mode: "stage2",
+                  campaignId,
+                  leadIds: [lead.id],
+                }}
+                open={preflightOpen}
+                onOpenChange={setPreflightOpen}
+                onConfirm={handleConfirmGenerateBrief}
+                isSubmitting={generateBriefMutation.isPending}
+              />
+            ) : null}
           </>
         ) : null}
       </SheetContent>

@@ -1,6 +1,12 @@
 import { useState } from "react"
 import { CheckSquare, Download, Bookmark, Archive, X, Play, Sparkles } from "lucide-react"
 import { Button } from "@rove/ui/components/button"
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@rove/ui/components/dropdown-menu"
 import type { ProspectStatus, TagItem } from "@/features/campaigns/domain/campaign"
 
 export function BulkActionBar({
@@ -102,6 +108,19 @@ export function BulkActionBar({
           <Bookmark className="size-3.5 text-amber-500" />
           Save
         </Button>
+
+        {onGenerateBriefs && (
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={isPending}
+            onClick={onGenerateBriefs}
+            className="h-8 gap-1 px-2.5 text-xs font-medium text-primary hover:text-primary"
+          >
+            <Sparkles className="size-3.5" />
+            Generate AI Briefs ({selectedCount})
+          </Button>
+        )}
 
         <Button
           variant="outline"

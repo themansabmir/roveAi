@@ -26,6 +26,7 @@ import { IMapsService, MAPS_PLUGIN } from "@plugins/maps/maps.plugin";
 import { IEmailService, EMAIL_PLUGIN } from "@plugins/email/email.plugin";
 import { teamRouter, invitationsRouter } from "@features/invitations/invitation.routes";
 import { ensureDefaultSuperAdmin } from "@features/auth/default-superadmin";
+import { billingRouter } from "@features/billing/credit.routes";
 
 export interface BootResult {
   app: Express;

@@ -25,6 +25,12 @@ import {
 } from "@/features/campaigns/domain/campaign"
 import { Button } from "@rove/ui/components/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@rove/ui/components/card"
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@rove/ui/components/dropdown-menu"
 import { Skeleton } from "@rove/ui/components/skeleton"
 import { ToneBadge } from "@/features/campaigns/presentation/ToneBadge"
 import { RunPipeline } from "@/features/campaigns/presentation/RunPipeline"
@@ -50,6 +56,7 @@ export function CampaignDetailPage() {
   const selectiveAuditMutation = useSelectiveAudit(organizationId ?? "", campaignId ?? "")
   const generateBriefsMutation = useGenerateBriefs(organizationId ?? "", campaignId ?? "")
   const downloadCsvMutation = useDownloadCsv(organizationId ?? "", campaignId ?? "")
+  const generateBulkBriefsMutation = useGenerateBulkBriefs(organizationId ?? "", campaignId ?? "")
   const tagsQuery = useTags(organizationId ?? "")
   const availableTags = tagsQuery.data ?? []
   const batchesQuery = useAuditBatches(organizationId ?? "", campaignId ?? "")
@@ -76,11 +83,7 @@ export function CampaignDetailPage() {
   }
 
   const data = campaign.data
-  const pending = run.isPending || cancel.isPending
-  const actionError = run.error ?? cancel.error
-  const active = data ? isActiveRun(data.status) : false
-  const hasLeads = Boolean(data && data.leads.length > 0)
-  const allLeads = data?.leads ?? []
+  const allLeads = useMemo(() => data?.leads ?? [], [data?.leads])
 
   // Counts for filter tabs
   const counts = useMemo(() => {
@@ -144,6 +147,19 @@ export function CampaignDetailPage() {
     })
   }, [allLeads, filterState])
 
+  if (isLoading) {
+    return <Skeleton className="h-48 w-full" />
+  }
+
+  if (!organizationId || !campaignId) {
+    return <p className="text-sm text-muted-foreground">Choose a workspace first.</p>
+  }
+
+  const pending = run.isPending || cancel.isPending
+  const actionError = run.error ?? cancel.error
+  const active = data ? isActiveRun(data.status) : false
+  const hasLeads = Boolean(data && data.leads.length > 0)
+
   // Bulk actions handlers
   const toggleSelect = (leadId: string) => {
     setSelectedLeadIds((prev) => {
@@ -204,8 +220,27 @@ export function CampaignDetailPage() {
     )
   }
 
-  const handleBulkExport = () => {
-    downloadCsvMutation.mutate(Array.from(selectedLeadIds))
+  const handleBulkExport = (reportType?: "audit" | "briefs" | "full") => {
+    downloadCsvMutation.mutate({ leadIds: Array.from(selectedLeadIds), reportType })
+  }
+
+  const handleBulkGenerateBriefs = () => {
+    if (selectedLeadIds.size === 0 || !campaignId) return
+    setPreflightTarget({
+      mode: "stage2",
+      campaignId,
+      leadIds: Array.from(selectedLeadIds),
+    })
+  }
+
+  const handleConfirmPreflight = async () => {
+    if (!preflightTarget) return
+    if (preflightTarget.mode === "stage1") {
+      await run.mutateAsync()
+    } else {
+      await generateBulkBriefsMutation.mutateAsync(preflightTarget.leadIds)
+      setSelectedLeadIds(new Set())
+    }
   }
 
   const handleOpenAuditModal = () => {
@@ -374,24 +409,70 @@ export function CampaignDetailPage() {
             </div>
             <div className="flex flex-wrap items-center gap-2">
               {hasLeads && (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={downloadCsvMutation.isPending}
-                  onClick={() => downloadCsvMutation.mutate(undefined)}
-                  className="gap-1.5"
-                >
-                  <Download className="size-3.5" />
-                  {downloadCsvMutation.isPending ? "Exporting..." : "Export all CSV"}
-                </Button>
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={downloadCsvMutation.isPending}
+                      className="gap-1.5"
+                    >
+                      <Download className="size-3.5" />
+                      {downloadCsvMutation.isPending ? "Exporting..." : "Export CSV"}
+                      <ChevronDown className="size-3 opacity-60" />
+                    </Button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end" className="w-56">
+                    <DropdownMenuItem
+                      onClick={() => downloadCsvMutation.mutate({ reportType: "full" })}
+                      className="text-xs"
+                    >
+                      Full Prospects Overview
+                    </DropdownMenuItem>
+                    <DropdownMenuItem
+                      onClick={() => downloadCsvMutation.mutate({ reportType: "audit" })}
+                      className="text-xs"
+                    >
+                      Website Audit & Tech Report
+                    </DropdownMenuItem>
+                    <DropdownMenuItem
+                      onClick={() => downloadCsvMutation.mutate({ reportType: "briefs" })}
+                      className="text-xs"
+                    >
+                      AI Opportunity Briefs & Pitches
+                    </DropdownMenuItem>
+                  </DropdownMenuContent>
+                </DropdownMenu>
               )}
               {data.status === "PAUSED" ? (
-                <Button size="sm" disabled={pending} onClick={() => void run.mutate()}>
+                <Button
+                  size="sm"
+                  disabled={pending}
+                  onClick={() =>
+                    setPreflightTarget({
+                      mode: "stage1",
+                      campaignId,
+                      campaignName: data.niche,
+                      maxLeads: data.maxLeads,
+                    })
+                  }
+                >
                   {run.isPending ? "Retrying…" : "Retry"}
                 </Button>
               ) : null}
               {!active && data.status !== "PAUSED" ? (
-                <Button size="sm" disabled={pending} onClick={() => void run.mutate()}>
+                <Button
+                  size="sm"
+                  disabled={pending}
+                  onClick={() =>
+                    setPreflightTarget({
+                      mode: "stage1",
+                      campaignId,
+                      campaignName: data.niche,
+                      maxLeads: data.maxLeads,
+                    })
+                  }
+                >
                   {run.isPending ? "Starting…" : hasLeads ? "Run again" : "Run"}
                 </Button>
               ) : null}
@@ -513,6 +594,17 @@ export function CampaignDetailPage() {
 
           {/* Handoff Panel */}
           {hasLeads ? <HandoffPanel /> : null}
+
+          <PreflightConfirmModal
+            organizationId={organizationId}
+            target={preflightTarget}
+            open={preflightTarget !== null}
+            onOpenChange={(open) => {
+              if (!open) setPreflightTarget(null)
+            }}
+            onConfirm={handleConfirmPreflight}
+            isSubmitting={run.isPending || generateBulkBriefsMutation.isPending}
+          />
         </>
       ) : null}
     </div>

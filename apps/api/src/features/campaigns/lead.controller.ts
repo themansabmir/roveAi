@@ -11,7 +11,10 @@ import {
 } from "./lead.schemas";
 
 export class LeadController {
-  constructor(private readonly service: LeadService) {}
+  constructor(
+    private readonly service: LeadService,
+    private readonly dispatcher?: JobDispatcher,
+  ) {}
 
   // GET /campaigns/:campaignId/leads
   listLeads = async (req: Request, res: Response, next: NextFunction) => {
@@ -124,11 +127,60 @@ export class LeadController {
       const organizationId = requiredOrg(req);
       const campaignId = requiredParam(req, "campaignId");
       const rawLeadIds = req.query["leadIds"] as string | undefined;
+      const reportType = (req.query["reportType"] as string | undefined) as "audit" | "briefs" | "full" | undefined;
       const leadIds = rawLeadIds ? rawLeadIds.split(",").filter(Boolean) : undefined;
-      const csv = await this.service.exportCsv(organizationId, campaignId, leadIds);
+      const csv = await this.service.exportCsv(organizationId, campaignId, leadIds, reportType);
+      const prefix = reportType === "audit" ? "audit-report" : reportType === "briefs" ? "briefs-report" : "prospects";
       res.setHeader("Content-Type", "text/csv; charset=utf-8");
-      res.setHeader("Content-Disposition", `attachment; filename="prospects-${campaignId}.csv"`);
+      res.setHeader("Content-Disposition", `attachment; filename="${prefix}-${campaignId}.csv"`);
       res.send(csv);
+    } catch (err) {
+      next(err);
+    }
+  };
+
+  // POST /campaigns/:campaignId/leads/brief  — bulk brief generation
+  generateBriefs = async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const organizationId = requiredOrg(req);
+      const campaignId = requiredParam(req, "campaignId");
+      const input = generateBriefSchema.parse(req.body);
+      const headerKey = req.header("Idempotency-Key") || req.header("X-Idempotency-Key");
+      const batchId = input.batchId ?? headerKey;
+      if (!this.dispatcher) throw new BadRequestError("Dispatcher not configured");
+      const result = await this.service.generateBriefs(
+        organizationId,
+        campaignId,
+        input.leadIds,
+        this.dispatcher,
+        batchId,
+        input.force
+      );
+      res.json({ ...result, total: input.leadIds.length });
+    } catch (err) {
+      next(err);
+    }
+  };
+
+  // POST /campaigns/:campaignId/leads/:leadId/brief  — single brief generation
+  generateSingleBrief = async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const organizationId = requiredOrg(req);
+      const campaignId = requiredParam(req, "campaignId");
+      const leadId = requiredParam(req, "leadId");
+      const headerKey = req.header("Idempotency-Key") || req.header("X-Idempotency-Key");
+      const batchId = (req.body as { batchId?: string })?.batchId ?? headerKey;
+      const force = (req.body as { force?: boolean })?.force;
+      if (!this.dispatcher) throw new BadRequestError("Dispatcher not configured");
+      const result = await this.service.generateBriefs(
+        organizationId,
+        campaignId,
+        [leadId],
+        this.dispatcher,
+        batchId,
+        force
+      );
+      res.json({ ...result, total: 1 });
     } catch (err) {
       next(err);
     }

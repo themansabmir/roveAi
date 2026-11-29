@@ -30,11 +30,6 @@ export function isValidStatusTransition(from: ProspectStatus, to: ProspectStatus
 
 // ---------------------------------------------------------------------------
 // computeNextAction — deterministic, no LLM calls
-// AuditStatus values: PENDING | SKIPPED_NO_WEBSITE | SKIPPED_NOT_OWNED_SITE |
-//                     SKIPPED_BY_ROBOTS | SKIPPED_BUDGET | UNREACHABLE | BLOCKED |
-//                     LOW_TEXT | COMPLETED | FAILED
-// AiStatus values: PENDING | SKIPPED_GATE | COMPLETED | UNAVAILABLE
-// ProspectStatus values: NEW | RESEARCHED | QUALIFIED | CONTACTED | DISMISSED
 // ---------------------------------------------------------------------------
 export function computeNextAction(lead: {
   archivedAt: string | null;
@@ -262,12 +257,242 @@ export class LeadService {
     if (!deleted) throw new NotFoundError("Tag not found");
   }
 
+  // ---------------------------------------------------------------------------
+  // Brief generation — on-demand dispatch
+  // ---------------------------------------------------------------------------
+
+  async generateBriefs(
+    organizationId: string,
+    campaignId: string,
+    leadIds: string[],
+    dispatcher: JobDispatcher,
+    clientBatchId?: string,
+    force?: boolean
+  ): Promise<{ dispatched: number; skipped: number; batchId: string }> {
+    const prisma = this.repository.prisma;
+
+    const { dispatched, skipped, batchId, jobsToDispatch } = await prisma.$transaction(
+      async (tx) => {
+        // 1. Wallet-first locking order — serializes concurrent brief-generation requests for this org
+        const account = await this.creditRepo.getAccountForUpdate(tx, organizationId);
+        if (!account) {
+          throw new InternalServerError(
+            `Credit account not found for organization ${organizationId}. This indicates a workspace initialization error.`
+          );
+        }
+
+        // 2. Resolve batch identity: retry of in-flight batch vs genuinely new batch
+        let resolvedBatchId = clientBatchId;
+        if (!resolvedBatchId) {
+          const activeJob = await tx.job.findFirst({
+            where: {
+              campaignId,
+              leadId: { in: leadIds },
+              kind: "INTERPRET",
+              status: { in: ["PENDING", "PROCESSING"] },
+              batchId: { not: null },
+            },
+            select: { batchId: true },
+          });
+
+          if (activeJob?.batchId) {
+            resolvedBatchId = activeJob.batchId;
+          } else {
+            resolvedBatchId = `batch_${randomBytes(8).toString("hex")}`;
+          }
+        }
+
+        // 3. Find eligible leads inside the locked transaction
+        const eligible = await this.repository.findLeadsForBriefGeneration(
+          organizationId,
+          campaignId,
+          leadIds,
+          force,
+          tx
+        );
+
+        const skippedCount = leadIds.length - eligible.length;
+        if (eligible.length === 0) {
+          return {
+            dispatched: 0,
+            skipped: skippedCount,
+            batchId: resolvedBatchId,
+            jobsToDispatch: [] as string[],
+          };
+        }
+
+        // 4. Reserve credits atomically using shared estimation logic
+        const idempotencyKey = `res:s2:${organizationId}:${campaignId}:batch:${resolvedBatchId}`;
+        const { totalCredits: estimatedCredits } = estimateStage2Cost({
+          eligibleLeadCount: eligible.length,
+        });
+
+        const reservation = await this.creditService.reserveInTx(tx, account, {
+          organizationId,
+          campaignId,
+          batchId: resolvedBatchId,
+          idempotencyKey,
+          estimatedCredits,
+        });
+
+        // 5. Create INTERPRET jobs, reservation items & mark aiStatus = PENDING atomically
+        const dispatchQueue: string[] = [];
+        const reservationItems: CreateReservationItemInput[] = [];
+        let dispatchedCount = 0;
+
+        for (const lead of eligible) {
+          let job = await tx.job.findFirst({
+            where: { leadId: lead.id, campaignId, kind: "INTERPRET", batchId: resolvedBatchId },
+            orderBy: { createdAt: "desc" },
+          });
+          if (!job) {
+            job = await tx.job.create({
+              data: {
+                campaignId,
+                organizationId,
+                leadId: lead.id,
+                batchId: resolvedBatchId,
+                kind: "INTERPRET",
+                status: "PENDING",
+              },
+            });
+          }
+          reservationItems.push({
+            reservationId: reservation.id,
+            leadId: lead.id,
+            jobId: job.id,
+            credits: CREDIT_RATES.BRIEF,
+          });
+          if (!job.dispatchedAt && job.status !== "COMPLETED" && job.status !== "CANCELLED") {
+            dispatchQueue.push(job.id);
+          }
+          dispatchedCount++;
+        }
+
+        await this.creditRepo.createReservationItems(tx, reservationItems);
+
+        await tx.campaignLead.updateMany({
+          where: { id: { in: eligible.map((l) => l.id) } },
+          data: { aiStatus: "PENDING" },
+        });
+
+        return {
+          dispatched: dispatchedCount,
+          skipped: skippedCount,
+          batchId: resolvedBatchId,
+          jobsToDispatch: dispatchQueue,
+        };
+      },
+      { maxWait: 10000, timeout: 15000 }
+    );
+
+    // 6. Dispatch jobs via outbox AFTER transaction commits
+    for (const jobId of jobsToDispatch) {
+      await dispatcher.dispatchJob(jobId);
+    }
+
+    return { dispatched, skipped, batchId };
+  }
+
   async exportCsv(
     organizationId: string,
     campaignId: string,
     leadIds?: string[],
+    reportType?: "audit" | "briefs" | "full",
   ): Promise<string> {
     const rows = await this.repository.getLeadsForExport(organizationId, campaignId, leadIds);
+
+    if (reportType === "audit") {
+      const headers = [
+        "Business Name",
+        "Website",
+        "Website Class",
+        "City",
+        "Rating",
+        "Review Count",
+        "Opportunity Score",
+        "Audit Status",
+        "Performance Score",
+        "Technical SEO Status",
+        "Next Action",
+        "Tags",
+        "Notes",
+      ];
+      const lines = [
+        headers.map((h) => `"${h}"`).join(","),
+        ...rows.map((r) => {
+          const nextAction = computeNextAction({
+            archivedAt: r.archivedAt,
+            prospectStatus: r.prospectStatus,
+            opportunityScore: r.opportunityScore,
+            auditStatus: r.auditStatus,
+            aiStatus: r.aiStatus,
+            brief: r.brief,
+          });
+          const perfAudit = r.audits.find((a) => a.module === "PERFORMANCE");
+          const seoAudit = r.audits.find((a) => a.module === "TECHNICAL_SEO");
+          const cols = [
+            csvSafe(r.business.name),
+            csvSafe(r.business.websiteUrl),
+            csvSafe(r.business.websiteClass),
+            csvSafe(r.business.city),
+            r.business.rating != null ? String(r.business.rating) : "",
+            r.business.reviewCount != null ? String(r.business.reviewCount) : "",
+            r.opportunityScore != null ? String(r.opportunityScore) : "",
+            csvSafe(r.auditStatus),
+            perfAudit?.score != null ? String(perfAudit.score) : "",
+            csvSafe(seoAudit?.status ?? ""),
+            csvSafe(nextAction.label),
+            csvSafe(r.tags.map((t) => t.name).join("; ")),
+            csvSafe(r.notes),
+          ];
+          return cols.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(",");
+        }),
+      ];
+      return lines.join("\r\n");
+    }
+
+    if (reportType === "briefs") {
+      const headers = [
+        "Business Name",
+        "Website",
+        "City",
+        "Rating",
+        "Review Count",
+        "Opportunity Score",
+        "AI Status",
+        "Headline Opportunity",
+        "Suggested Service",
+        "Confidence",
+        "Value Proposition",
+        "Outreach Angle",
+        "Cold Email Draft",
+        "Phone Script Draft",
+      ];
+      const lines = [
+        headers.map((h) => `"${h}"`).join(","),
+        ...rows.map((r) => {
+          const cols = [
+            csvSafe(r.business.name),
+            csvSafe(r.business.websiteUrl),
+            csvSafe(r.business.city),
+            r.business.rating != null ? String(r.business.rating) : "",
+            r.business.reviewCount != null ? String(r.business.reviewCount) : "",
+            r.opportunityScore != null ? String(r.opportunityScore) : "",
+            csvSafe(r.aiStatus),
+            csvSafe(r.brief?.headlineOpportunity),
+            csvSafe(r.brief?.suggestedService),
+            csvSafe(r.brief?.confidence),
+            csvSafe(r.brief?.valueProposition),
+            csvSafe(r.brief?.outreachAngle),
+            csvSafe(r.brief?.coldEmailDraft),
+            csvSafe(r.brief?.callScriptDraft),
+          ];
+          return cols.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(",");
+        }),
+      ];
+      return lines.join("\r\n");
+    }
 
     const headers = [
       "Business Name",
@@ -280,6 +505,8 @@ export class LeadService {
       "Prospect Status",
       "Next Action",
       "Audit Status",
+      "AI Status",
+      "Headline Opportunity",
       "Tags",
       "Notes",
       "Saved",
@@ -308,6 +535,8 @@ export class LeadService {
           csvSafe(r.prospectStatus),
           csvSafe(nextAction.label),
           csvSafe(r.auditStatus),
+          csvSafe(r.aiStatus),
+          csvSafe(r.brief?.headlineOpportunity),
           csvSafe(r.tags.map((t) => t.name).join("; ")),
           csvSafe(r.notes),
           r.savedAt ? "Yes" : "No",

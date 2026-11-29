@@ -252,7 +252,8 @@ export async function downloadCampaignCsv(organizationId: string, campaignId: st
   const url = window.URL.createObjectURL(blob)
   const link = document.createElement("a")
   link.href = url
-  link.setAttribute("download", `prospects-${campaignId}.csv`)
+  const prefix = reportType === "audit" ? "audit-report" : reportType === "briefs" ? "briefs-report" : "prospects"
+  link.setAttribute("download", `${prefix}-${campaignId}.csv`)
   document.body.appendChild(link)
   link.click()
   document.body.removeChild(link)

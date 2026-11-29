@@ -22,23 +22,8 @@ export class WorkspaceService {
       return existing;
     }
 
-    let created: WorkspaceView | null = null;
-    for (let attempt = 0; attempt < 3 && !created; attempt += 1) {
-      try {
-        created = await this.repository.create({
-          userId,
-          name,
-          slug: agencySlug(name),
-        });
-      } catch (err) {
-        if (!this.repository.isUniqueViolation(err) || attempt === 2) throw err;
-      }
-    }
-    if (!created) {
-      throw new Error("Could not create workspace");
-    }
-
-    await this.repository.setActiveOrganization(sessionId, created.id);
-    return created;
+    const workspace = await this.repository.provisionAtomically(userId, name, agencySlug);
+    await this.repository.setActiveOrganization(sessionId, workspace.id);
+    return workspace;
   }
 }

@@ -48,6 +48,13 @@ export class InterpretService {
     if (!lead || lead.campaign.status === "CANCELLED") {
       console.log(`[InterpretService.execute] 🛑 Campaign lead missing or cancelled`);
       await this.repository.finishJob(payload.jobId, "CANCELLED");
+      if (payload.batchId) {
+        await this.settleOrReleaseLeadItem(
+          "RELEASED",
+          payload,
+          `Stage 2 brief cancelled for lead ${payload.leadId}`
+        );
+      }
       return;
     }
 
