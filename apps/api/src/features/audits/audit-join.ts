@@ -4,7 +4,8 @@ import { JobDispatcher } from "@features/jobs/job-dispatcher";
 import { JobPublisher } from "./audit-scheduler";
 import { campaignOutcome, leadAuditStatus, REQUIRED_MODULES } from "./join";
 import { computeLeadScoreBreakdown, persistLeadScore } from "./scoring/lead-scoring";
-import { CreditService } from "../credits/credit.service";
+import { CreditRepository } from "@features/billing/credit.repository";
+import { CreditService } from "@features/billing/credit.service";
 
 export async function publishIfReady(
   prisma: PrismaClient,
@@ -23,7 +24,7 @@ export async function publishIfReady(
   const queue = maybePayload ? (queueOrPayload as JobPublisher) : undefined;
   const payload = (maybePayload ?? queueOrPayload) as AuditJobPayload;
   console.log(`[JoinBarrier.publishIfReady] 🔀 Evaluating lead completion for lead: ${payload.leadId} (jobId: ${payload.jobId})`);
-  const { interpretJobId, interpretJobIds, completedReservations, settledLeadId } = await prisma.$transaction(async (tx) => {
+  const { interpretJobId, interpretJobIds, completedReservations } = await prisma.$transaction(async (tx) => {
     await tx.$queryRaw(
       Prisma.sql`SELECT id FROM "campaign_lead" WHERE id = ${payload.leadId} FOR UPDATE`
     );
@@ -267,15 +268,19 @@ export async function publishIfReady(
     return { interpretJobId: interpret.id, interpretJobIds: [], completedReservations, settledLeadId: null };
   });
 
-  const creditService = new CreditService(prisma);
-  if (settledLeadId) {
-    await creditService.settleLeadReport(settledLeadId, { reason: "Complete audit report generated" }).catch(() => {});
-  }
+  const creditService = new CreditService(new CreditRepository(prisma));
 
   // Finalize any completed credit reservations
   if (completedReservations.length > 0) {
     for (const res of completedReservations) {
-      await creditService.commitReservation(res.id, res.units).catch(() => {});
+      await creditService
+        .commit({
+          organizationId: payload.organizationId,
+          reservationId: res.id,
+          actualCredits: Math.max(0, Math.round(res.units)),
+          reason: `Selective audit batch completed`,
+        })
+        .catch(() => {});
     }
   }
 

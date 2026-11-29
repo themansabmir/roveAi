@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { computeNextAction, LeadService } from "./lead.service";
 import { CampaignRepository } from "./campaign.repository";
-import { CreditService } from "@features/credits/credit.service";
+import { CreditService } from "@features/billing/credit.service";
 import { ForbiddenError, NotFoundError, ConflictError } from "@core/errors";
 
 describe("computeNextAction", () => {
@@ -289,10 +289,10 @@ describe("LeadService", () => {
     };
 
     const mockCreditService = {
-      reserveCredits: vi.fn().mockResolvedValue({ id: "res_abc", amount: 16 }),
-      commitReservation: vi.fn().mockResolvedValue({ status: "COMMITTED" }),
-      releaseReservation: vi.fn().mockResolvedValue({ status: "RELEASED" }),
-      getBalance: vi.fn().mockResolvedValue({ balance: 500, lifetimeGranted: 500, lifetimeConsumed: 0 }),
+      reserve: vi.fn().mockResolvedValue({ id: "res_abc", estimated: 16 }),
+      commit: vi.fn().mockResolvedValue({ status: "CAPTURED" }),
+      release: vi.fn().mockResolvedValue({ status: "RELEASED" }),
+      getBalance: vi.fn().mockResolvedValue({ balance: 500, reserved: 0, lifetimeGranted: 500 }),
     } as unknown as CreditService;
 
     const mockPrisma = {
@@ -306,8 +306,8 @@ describe("LeadService", () => {
         create: vi.fn().mockResolvedValue({ id: "batch_abc" }),
         findUnique: vi.fn().mockResolvedValue(null),
       },
-      reservationItem: {
-        findMany: vi.fn().mockResolvedValue([]),
+      creditReservationItem: {
+        createMany: vi.fn().mockResolvedValue({ count: 2 }),
       },
       leadActivityLog: {
         createMany: vi.fn().mockResolvedValue({ count: 2 }),
@@ -405,8 +405,8 @@ describe("LeadService", () => {
 
     it("successfully triggers generateBriefs for owned leads", async () => {
       mockPrisma.campaignLead.findMany.mockResolvedValueOnce([
-        { id: "lead_1", auditStatus: "COMPLETED" },
-        { id: "lead_2", auditStatus: "COMPLETED" },
+        { id: "lead_1", auditStatus: "COMPLETED", aiStatus: "NOT_REQUESTED", business: { name: "Biz 1", websiteUrl: "https://example.com", websiteClass: "OWNED_SITE" } },
+        { id: "lead_2", auditStatus: "COMPLETED", aiStatus: "NOT_REQUESTED", business: { name: "Biz 2", websiteUrl: "https://example.org", websiteClass: "OWNED_SITE" } },
       ]);
 
       const result = await auditService.generateBriefs(
@@ -416,10 +416,10 @@ describe("LeadService", () => {
         "user_1"
       );
 
-      expect(result).toEqual({
+      expect(result).toMatchObject({
         queuedCount: 2,
         reservationId: "res_abc",
-        unitsEstimated: 2,
+        unitsEstimated: 10,
       });
       expect(mockAuditScheduler.scheduleAiBriefs).toHaveBeenCalledWith("camp_1", ["lead_1", "lead_2"]);
     });

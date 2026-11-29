@@ -4,7 +4,6 @@ import { AiEvidenceContext, BriefData, BriefDataSchema } from "@plugins/ai/ai.ty
 import { InterpretRepository } from "./interpret.repository";
 import { computeLeadScoreBreakdown } from "./scoring/lead-scoring";
 import { LeadScoreBreakdown } from "./scoring/score-types";
-import { CreditService } from "@features/credits/credit.service";
 import { CreditRepository } from "@features/billing/credit.repository";
 import { CreditService as BillingCreditService } from "@features/billing/credit.service";
 
@@ -38,9 +37,6 @@ export class InterpretService {
             payload,
             `Stage 2 brief failed for lead ${payload.leadId}: ${msg.slice(0, 120)}`
           );
-        } else if (this.repository.prisma) {
-          const cs = new CreditService(this.repository.prisma);
-          await cs.releaseLeadReport(payload.leadId, `AI interpretation failed: ${msg}`).catch(() => {});
         }
       } else {
         console.warn(`[InterpretService.run] ⚠️ Retrying after error: ${msg}`);
@@ -109,9 +105,6 @@ export class InterpretService {
     await this.repository.finishJob(payload.jobId, "COMPLETED");
     if (payload.batchId) {
       await this.settleOrReleaseLeadItem("CAPTURED", payload);
-    } else if (this.repository.prisma) {
-      const cs = new CreditService(this.repository.prisma);
-      await cs.settleLeadReport(lead.id, { reason: "Complete AI brief report generated" }).catch(() => {});
     }
   }
 

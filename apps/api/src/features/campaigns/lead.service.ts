@@ -8,7 +8,6 @@ import { JobDispatcher } from "@features/jobs/job-dispatcher";
 import { CreditRepository as BillingCreditRepository } from "@features/billing/credit.repository";
 import { CreditService as BillingCreditService } from "@features/billing/credit.service";
 import { CREDIT_RATES, CreateReservationItemInput, estimateStage2Cost } from "@features/billing/credit.types";
-import { CreditService } from "../credits/credit.service";
 // ---------------------------------------------------------------------------
 // CSV injection sanitization: prefix dangerous chars with a tab
 // ---------------------------------------------------------------------------
@@ -107,24 +106,22 @@ export function computeNextAction(lead: {
 // ---------------------------------------------------------------------------
 export class LeadService {
   private readonly auditScheduler?: AuditScheduler;
-  private readonly creditService: CreditService;
   private readonly billingCreditRepo: BillingCreditRepository;
   private readonly billingCreditService: BillingCreditService;
 
   constructor(
     private readonly repository: CampaignRepository,
     auditSchedulerOrBillingService?: AuditScheduler | BillingCreditService,
-    creditService?: CreditService
+    billingCreditServiceOverride?: BillingCreditService
   ) {
+    this.billingCreditRepo = new BillingCreditRepository(repository.prisma);
     if (auditSchedulerOrBillingService instanceof BillingCreditService) {
       this.billingCreditService = auditSchedulerOrBillingService;
-      this.billingCreditRepo = new BillingCreditRepository(repository.prisma);
     } else {
       this.auditScheduler = auditSchedulerOrBillingService;
-      this.billingCreditRepo = new BillingCreditRepository(repository.prisma);
-      this.billingCreditService = new BillingCreditService(this.billingCreditRepo);
+      this.billingCreditService =
+        billingCreditServiceOverride ?? new BillingCreditService(this.billingCreditRepo);
     }
-    this.creditService = creditService ?? new CreditService(repository.prisma);
   }
 
   async list(
@@ -675,11 +672,14 @@ export class LeadService {
 
     const estimatedUnits = dedupedIds.length;
 
-    // --- Fix 1 step (a): Reserve credits atomically (already its own tx) ---
-    const reservation = await this.creditService.reserveCredits(organizationId, dedupedIds, {
+    // --- Fix 1 step (a): Reserve credits atomically via unified billing service ---
+    const auditResKey =
+      idempotencyKey ?? `res:audit:${organizationId}:${campaignId}:${randomBytes(6).toString("hex")}`;
+    const reservation = await this.billingCreditService.reserve({
+      organizationId,
       campaignId,
-      reason: `Reserved ${estimatedUnits} RU for selective prospect audit (${dedupedIds.length} leads)`,
-      ...(idempotencyKey ? { idempotencyKey } : {}),
+      idempotencyKey: auditResKey,
+      estimatedCredits: estimatedUnits,
     });
 
     const toolsRequested = (input.tools ?? ["CRAWL", "PERFORMANCE"]).map((t) =>
@@ -922,28 +922,29 @@ export class LeadService {
     // 2. If any leads are already audited (COMPLETED, PARTIALLY_COMPLETED, FAILED), schedule AI brief directly
     if (readyForBrief.length > 0) {
       const readyIds = readyForBrief.map((l) => l.id);
-      const existingItems = await this.repository.prisma.reservationItem.findMany({
-        where: {
-          leadId: { in: readyIds },
-          status: { in: ["RESERVED", "COMMITTED"] },
-        },
-        select: { leadId: true },
+      const batchId = randomBytes(8).toString("hex");
+      const { totalCredits: estimatedBriefCredits } = estimateStage2Cost({
+        eligibleLeadCount: readyIds.length,
       });
-      const coveredLeadIds = new Set(existingItems.map((i) => i.leadId));
-      const leadsNeedingReservation = readyIds.filter((id) => !coveredLeadIds.has(id));
-
-      if (leadsNeedingReservation.length > 0) {
-        const reservation = await this.creditService.reserveCredits(
-          organizationId,
-          leadsNeedingReservation,
-          {
-            campaignId,
-            reason: `Reserved ${leadsNeedingReservation.length} RU for AI sales brief synthesis`,
-          }
+      const reservation = await this.billingCreditService.reserve({
+        organizationId,
+        campaignId,
+        batchId,
+        idempotencyKey: `res:s2:${organizationId}:${campaignId}:batch:${batchId}`,
+        estimatedCredits: estimatedBriefCredits,
+      });
+      await this.repository.prisma.$transaction(async (tx) => {
+        await this.billingCreditRepo.createReservationItems(
+          tx,
+          readyIds.map((leadId) => ({
+            reservationId: reservation.id,
+            leadId,
+            credits: CREDIT_RATES.BRIEF,
+          }))
         );
-        reservationId = reservation.id;
-        unitsEstimated += leadsNeedingReservation.length;
-      }
+      });
+      reservationId = reservation.id;
+      unitsEstimated += estimatedBriefCredits;
 
       if (!this.auditScheduler) {
         throw new Error("AuditScheduler not configured");
