@@ -10,6 +10,8 @@ import { AuditWrite, JobPublisher } from "./audit-scheduler";
 import { analyzePages, FindingDraft, inspectPage, PageInspect, scoreFromFindings, selectCrawlUrls } from "./analyzers";
 import { CrawlRepository } from "./crawl.repository";
 import { contentHash } from "./url";
+import { CreditRepository } from "@features/billing/credit.repository";
+import { CreditService } from "@features/billing/credit.service";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -33,56 +35,100 @@ export class CrawlService {
     }
     if (claim !== "ready") return;
 
+    let outcome: "completed" | "failed" | "cancelled";
     try {
-      await this.execute(payload);
+      outcome = await this.execute(payload);
     } catch (err) {
       if (meta.retrycount >= meta.retrylimit) {
         console.error(`[CrawlService.run] ❌ Crawl terminal failure:`, err);
         await this.failModules(payload, "FAILED", errorMessage(err));
         await this.repository.publishIfReady(this.queue, payload);
         await this.repository.finishJob(payload.jobId, "FAILED", errorMessage(err));
+        await this.settleOrReleaseCrawlItem("RELEASED", payload, errorMessage(err));
         return;
       }
       await this.repository.releaseJob(payload.jobId);
       throw err;
     }
-    console.log(`[CrawlService.run] ✅ Crawl completed for lead: ${payload.leadId}. Triggering publishIfReady()`);
+    if (outcome === "cancelled") {
+      await this.settleOrReleaseCrawlItem("RELEASED", payload, "Campaign cancelled");
+      return;
+    }
+    console.log(`[CrawlService.run] ✅ Crawl ${outcome} for lead: ${payload.leadId}. Triggering publishIfReady()`);
     await this.repository.publishIfReady(this.queue, payload);
-    await this.repository.finishJob(payload.jobId, "COMPLETED");
+    await this.repository.finishJob(payload.jobId, outcome === "completed" ? "COMPLETED" : "FAILED");
+    await this.settleOrReleaseCrawlItem(
+      outcome === "completed" ? "CAPTURED" : "RELEASED",
+      payload,
+      outcome === "completed" ? undefined : "Crawl blocked, skipped by robots, or unreachable"
+    );
   }
 
-  private async execute(payload: AuditJobPayload): Promise<void> {
+  private async settleOrReleaseCrawlItem(
+    mode: "CAPTURED" | "RELEASED",
+    payload: AuditJobPayload,
+    reason?: string
+  ): Promise<void> {
+    if (!payload.batchId || !this.repository.prisma) return;
+    try {
+      const creditService = new CreditService(new CreditRepository(this.repository.prisma));
+      if (mode === "CAPTURED") {
+        await creditService.settleStage2Item({
+          organizationId: payload.organizationId,
+          campaignId: payload.campaignId,
+          batchId: payload.batchId,
+          leadId: payload.leadId,
+          jobId: payload.jobId,
+          kind: "CRAWL",
+        });
+      } else {
+        await creditService.releaseStage2Item({
+          organizationId: payload.organizationId,
+          campaignId: payload.campaignId,
+          batchId: payload.batchId,
+          leadId: payload.leadId,
+          jobId: payload.jobId,
+          kind: "CRAWL",
+          reason,
+        });
+      }
+    } catch (err) {
+      logger.warn({ err, leadId: payload.leadId, batchId: payload.batchId }, "CrawlService: failed to settle/release credit item");
+    }
+  }
+
+  private async execute(payload: AuditJobPayload): Promise<"completed" | "failed" | "cancelled"> {
     const lead = await this.repository.findLeadForCrawl(payload.leadId);
     if (!lead || lead.campaign.status === "CANCELLED") {
       console.log(`[CrawlService.execute] 🛑 Campaign lead missing or cancelled`);
       await this.repository.finishJob(payload.jobId, "CANCELLED");
-      return;
+      return "cancelled";
     }
 
     const reused = await this.reuseRecent(payload);
     if (reused) {
       console.log(`[CrawlService.execute] ♻️ Reusing cached snapshot from last 24h: ${reused.snapshotId}`);
       await this.writeCompleted(payload, reused.snapshotId, reused.pages);
-      return;
+      return "completed";
     }
 
     const home = parseHttpUrl(payload.url);
     if (!home) {
       console.log(`[CrawlService.execute] 🚫 URL is not valid public http(s): ${payload.url}`);
       await this.failModules(payload, "BLOCKED", "website url is not public http(s)");
-      return;
+      return "failed";
     }
 
     const robots = await this.readText(new URL("/robots.txt", home.origin).toString());
     if (robots.outcome === "blocked") {
       await this.failModules(payload, "BLOCKED", "robots fetch was blocked");
-      return;
+      return "failed";
     }
     const robotsBody = robots.outcome === "ok" ? robots.text : "";
     const homePath = `${home.pathname || "/"}${home.search}`;
     if (robotsBody && !robotsAllows(robotsBody, homePath)) {
       await this.failModules(payload, "SKIPPED_BY_ROBOTS", "robots.txt disallows the homepage");
-      return;
+      return "failed";
     }
 
     let homepage;
@@ -94,12 +140,12 @@ export class CrawlService {
       if (err instanceof FetchError && err.code === "blocked") {
         console.warn(`[CrawlService.execute] 🚫 SSRF blocked URL: ${payload.url}`);
         await this.failModules(payload, "BLOCKED", err.message);
-        return;
+        return "failed";
       }
       if (err instanceof FetchError) {
         console.warn(`[CrawlService.execute] ⚠️ Site unreachable: ${payload.url}`);
         await this.failModules(payload, "UNREACHABLE", err.message);
-        return;
+        return "failed";
       }
       throw err;
     }
@@ -157,6 +203,7 @@ export class CrawlService {
       payload.jobId
     );
     console.log(`[CrawlService.execute] 📊 Recorded WEBSITE_PAGE usage (+${documents.length})`);
+    return "completed";
   }
 
   private async writeCompleted(payload: AuditJobPayload, snapshotId: string, pages: PageInspect[]): Promise<void> {

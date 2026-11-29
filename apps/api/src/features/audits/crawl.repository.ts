@@ -7,7 +7,7 @@ import { AuditWrite, JobPublisher } from "./audit-scheduler";
 import { finishJob, replaceAudit } from "./audit-write";
 
 export class CrawlRepository {
-  constructor(private readonly prisma: PrismaClient) {}
+  constructor(public readonly prisma: PrismaClient) {}
 
   claimJob(jobId: string, timeoutMs: number): Promise<JobClaim> {
     return claimJob(this.prisma, jobId, timeoutMs);
@@ -31,8 +31,10 @@ export class CrawlRepository {
     queueOrPayload: JobPublisher | AuditJobPayload,
     maybePayload?: AuditJobPayload
   ): Promise<void> {
-    const payload = (maybePayload ?? queueOrPayload) as AuditJobPayload;
-    return publishIfReady(this.prisma, payload);
+    if (maybePayload) {
+      return publishIfReady(this.prisma, queueOrPayload as JobPublisher, maybePayload);
+    }
+    return publishIfReady(this.prisma, queueOrPayload as AuditJobPayload);
   }
 
   replaceAudit(jobId: string, input: AuditWrite): Promise<void> {

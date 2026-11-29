@@ -322,6 +322,29 @@ export function CampaignDetailPage() {
     )
   }
 
+  const handleRetryLeadAudit = (leadId: string) => {
+    selectiveAuditMutation.mutate(
+      {
+        leadIds: [leadId],
+        tools: ["CRAWL", "PERFORMANCE"],
+        retryFailedOnly: true,
+        generateAiBrief: false,
+      },
+      {
+        onSuccess: (result) => {
+          if (result.scheduledLeads === 0) {
+            toast.info("All requested audit tools have already completed for this prospect.")
+          } else {
+            toast.success("Retrying failed technical audit tool(s).")
+          }
+        },
+        onError: (err) => {
+          toast.error(err instanceof Error ? err.message : "Failed to retry audit")
+        },
+      }
+    )
+  }
+
   const handleSingleBrief = (leadId: string) => {
     generateBriefsMutation.mutate(
       {
@@ -530,6 +553,7 @@ export function CampaignDetailPage() {
                 availableTags={availableTags}
                 onAddTagToLead={handleSingleAddTag}
                 onSingleAudit={handleSingleAudit}
+                onRetryAudit={handleRetryLeadAudit}
                 onSingleBrief={handleSingleBrief}
                 isPending={updateLeadMutation.isPending || selectiveAuditMutation.isPending}
               />

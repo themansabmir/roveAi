@@ -1,5 +1,7 @@
 import { useQuery } from "@tanstack/react-query"
 import {
+  estimateAudit,
+  estimateDiscovery,
   estimateStage1,
   estimateStage2,
   getBillingBalance,
@@ -82,6 +84,58 @@ export function useEstimateStage2(
       Boolean(input.force),
     ] as const,
     queryFn: () => estimateStage2(organizationId, input),
+    enabled:
+      enabled &&
+      organizationId.length > 0 &&
+      input.campaignId.length > 0 &&
+      input.leadIds.length > 0,
+    staleTime: 0,
+    gcTime: 0,
+  })
+}
+
+export function useEstimateDiscovery(
+  organizationId: string,
+  maxLeads: number,
+  enabled = true,
+) {
+  return useQuery({
+    queryKey: ["billing", "estimate", "discovery", organizationId, maxLeads] as const,
+    queryFn: () => estimateDiscovery(organizationId, maxLeads),
+    enabled: enabled && organizationId.length > 0 && maxLeads >= 1,
+    staleTime: 0,
+    gcTime: 0,
+  })
+}
+
+export function useEstimateAudit(
+  organizationId: string,
+  input: {
+    campaignId: string
+    leadIds: string[]
+    tools?: ("CRAWL" | "PERFORMANCE")[]
+    retryFailedOnly?: boolean
+    generateAiBrief?: boolean
+    topNBriefsCount?: number
+  },
+  enabled = true,
+) {
+  const leadIdsKey = input.leadIds.join(",")
+  const toolsKey = (input.tools ?? ["CRAWL", "PERFORMANCE"]).join(",")
+  return useQuery({
+    queryKey: [
+      "billing",
+      "estimate",
+      "audit",
+      organizationId,
+      input.campaignId,
+      leadIdsKey,
+      toolsKey,
+      Boolean(input.retryFailedOnly),
+      Boolean(input.generateAiBrief),
+      input.topNBriefsCount ?? null,
+    ] as const,
+    queryFn: () => estimateAudit(organizationId, input),
     enabled:
       enabled &&
       organizationId.length > 0 &&

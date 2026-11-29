@@ -11,8 +11,10 @@ import { runOutboxSweep } from "@features/jobs/outbox-sweep";
 
 export async function runRole(role: "discover" | "crawl" | "psi" | "interpret" | "all"): Promise<void> {
   const config = loadConfig();
+  let sweepTimer: NodeJS.Timeout | undefined;
   const shutdown = async () => {
     logger.info({ role }, "Worker shutdown initiated");
+    if (sweepTimer) clearInterval(sweepTimer);
     await registry.shutdownAll();
     process.exit(0);
   };
@@ -41,6 +43,14 @@ export async function runRole(role: "discover" | "crawl" | "psi" | "interpret" |
     const prisma = registry.get<IPrismaService>(PRISMA_PLUGIN).client;
     const queue = registry.get<IQueueService>(QUEUE_PLUGIN);
     await runOutboxSweep(prisma, queue);
+
+    // Periodic background sweep (every 5 minutes) to recover expired reservations & outbox jobs
+    sweepTimer = setInterval(() => {
+      void runOutboxSweep(prisma, queue).catch((err) => {
+        logger.warn({ err }, "periodic outbox sweep failed (non-fatal)");
+      });
+    }, 5 * 60 * 1000);
+    sweepTimer.unref();
   } catch (err) {
     // A sweep failure must never prevent the worker from starting.
     logger.error({ err }, "startup outbox sweep failed (non-fatal)");

@@ -2,6 +2,8 @@ import { Request, Response, NextFunction } from "express";
 import { UnauthorizedError } from "@core/errors";
 import { CreditService } from "./credit.service";
 import {
+  EstimateAuditSchema,
+  EstimateDiscoverySchema,
   EstimateStage1Schema,
   EstimateStage2Schema,
   LedgerQuerySchema,
@@ -70,6 +72,30 @@ export function createBillingController(creditService: CreditService) {
         const orgId = requiredOrg(req);
         const input = EstimateStage2Schema.parse(req.body);
         const result = await creditService.estimateStage2(orgId, input);
+        res.json({ data: result });
+      } catch (err) {
+        next(err);
+      }
+    },
+
+    /** POST /estimate/discovery — Level 1 pre-flight estimation (Discovery only). */
+    async estimateDiscovery(req: Request, res: Response, next: NextFunction) {
+      try {
+        const orgId = requiredOrg(req);
+        const input = EstimateDiscoverySchema.parse(req.body);
+        const result = await creditService.estimateDiscovery(orgId, input);
+        res.json({ data: result });
+      } catch (err) {
+        next(err);
+      }
+    },
+
+    /** POST /estimate/audit — Level 2 pre-flight estimation (Technical Audit + optional Briefs). */
+    async estimateAudit(req: Request, res: Response, next: NextFunction) {
+      try {
+        const orgId = requiredOrg(req);
+        const input = EstimateAuditSchema.parse(req.body);
+        const result = await creditService.estimateAudit(orgId, input);
         res.json({ data: result });
       } catch (err) {
         next(err);

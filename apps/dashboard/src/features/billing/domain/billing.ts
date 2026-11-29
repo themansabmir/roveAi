@@ -1,4 +1,10 @@
-import type { PreflightStatus, Stage1CostResult, Stage2CostResult } from "@rove/billing-shared"
+import type {
+  AuditCostResult,
+  DiscoveryCostResult,
+  PreflightStatus,
+  Stage1CostResult,
+  Stage2CostResult,
+} from "@rove/billing-shared"
 
 export type CreditTxKind =
   | "GRANT"
@@ -61,6 +67,17 @@ export interface Stage1EstimationResponse {
 
 export interface Stage2EstimationResponse {
   estimation: Stage2CostResult
+  preflight: PreflightStatus
+}
+
+export interface DiscoveryEstimationResponse {
+  estimation: DiscoveryCostResult
+  preflight: PreflightStatus
+  quota: DiscoveryQuotaStatus
+}
+
+export interface AuditEstimationResponse {
+  estimation: AuditCostResult
   preflight: PreflightStatus
 }
 

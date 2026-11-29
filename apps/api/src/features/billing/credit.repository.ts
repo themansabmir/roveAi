@@ -4,6 +4,7 @@ import {
   CreditPack,
   CreditReservation,
   CreditReservationItemStatus,
+  JobKind,
   Prisma,
   PrismaClient,
   ReservationStatus,
@@ -44,6 +45,7 @@ function toReservationView(row: CreditReservation): CreditReservationView {
     captured: Number(row.captured),
     uncovered: row.uncovered,
     status: row.status,
+    expiresAt: row.expiresAt,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
@@ -186,6 +188,7 @@ export class CreditRepository {
         jobId: input.jobId,
         runId: input.runId,
         batchId: input.batchId,
+        expiresAt: input.expiresAt ?? null,
       },
     });
     return toReservationView(row);
@@ -331,10 +334,14 @@ export class CreditRepository {
     take = 50,
     client: DbClient = this.prisma
   ): Promise<CreditReservationView[]> {
+    const now = new Date();
     const rows = await client.creditReservation.findMany({
       where: {
         status: "OPEN",
-        createdAt: { lt: olderThan },
+        OR: [
+          { expiresAt: { lt: now } },
+          { expiresAt: null, createdAt: { lt: olderThan } },
+        ],
       },
       orderBy: { createdAt: "asc" },
       take,
@@ -423,10 +430,81 @@ export class CreditRepository {
         id: { in: leadIds },
         campaignId,
         campaign: { organizationId },
-        auditStatus: "COMPLETED",
+        auditStatus: { in: ["COMPLETED", "PARTIALLY_COMPLETED"] },
         ...(force ? {} : { aiStatus: { not: "COMPLETED" } }),
       },
     });
+  }
+
+  /**
+   * Counts eligible leads and per-tool runs for Level 2 technical audit pre-flight estimation.
+   * When `retryFailedOnly` is true, skips any tool whose module(s) already reached COMPLETED.
+   */
+  async countAuditableLeadsAndTools(
+    organizationId: string,
+    campaignId: string,
+    leadIds: string[],
+    tools: ("CRAWL" | "PERFORMANCE")[],
+    retryFailedOnly = false,
+    client: DbClient = this.prisma
+  ): Promise<{ eligibleLeadCount: number; crawlCount: number; psiCount: number }> {
+    const dedupedIds = [...new Set(leadIds)];
+    if (dedupedIds.length === 0) {
+      return { eligibleLeadCount: 0, crawlCount: 0, psiCount: 0 };
+    }
+
+    const leads = await client.campaignLead.findMany({
+      where: {
+        id: { in: dedupedIds },
+        campaignId,
+        campaign: { organizationId },
+        auditStatus: { notIn: ["QUEUED", "RUNNING", "PENDING"] },
+        business: { websiteUrl: { not: null } },
+      },
+      select: {
+        id: true,
+        audits: retryFailedOnly
+          ? {
+              orderBy: { createdAt: "desc" },
+              select: { module: true, status: true },
+            }
+          : false,
+      },
+    });
+
+    let eligibleLeadCount = 0;
+    let crawlCount = 0;
+    let psiCount = 0;
+
+    for (const lead of leads) {
+      let needsCrawl = tools.includes("CRAWL");
+      let needsPsi = tools.includes("PERFORMANCE");
+
+      if (retryFailedOnly && Array.isArray(lead.audits)) {
+        const latestByModule = new Map<string, string>();
+        for (const audit of lead.audits) {
+          if (!latestByModule.has(audit.module)) {
+            latestByModule.set(audit.module, audit.status);
+          }
+        }
+        if (needsCrawl) {
+          const seoDone = latestByModule.get("TECHNICAL_SEO") === "COMPLETED";
+          const expDone = latestByModule.get("WEBSITE_EXPERIENCE") === "COMPLETED";
+          if (seoDone && expDone) needsCrawl = false;
+        }
+        if (needsPsi && latestByModule.get("PERFORMANCE") === "COMPLETED") {
+          needsPsi = false;
+        }
+      }
+
+      if (!needsCrawl && !needsPsi) continue;
+
+      eligibleLeadCount += 1;
+      if (needsCrawl) crawlCount += 1;
+      if (needsPsi) psiCount += 1;
+    }
+
+    return { eligibleLeadCount, crawlCount, psiCount };
   }
 
   /**
@@ -487,6 +565,7 @@ export class CreditRepository {
         reservationId: item.reservationId,
         leadId: item.leadId,
         jobId: item.jobId ?? null,
+        kind: item.kind ?? "INTERPRET",
         credits: item.credits,
         status: "PENDING",
       })),
@@ -497,11 +576,12 @@ export class CreditRepository {
   async findReservationItem(
     client: DbClient,
     reservationId: string,
-    leadId: string
+    leadId: string,
+    kind: JobKind = "INTERPRET"
   ): Promise<CreditReservationItemView | null> {
     return client.creditReservationItem.findUnique({
       where: {
-        reservationId_leadId: { reservationId, leadId },
+        reservationId_leadId_kind: { reservationId, leadId, kind },
       },
     });
   }

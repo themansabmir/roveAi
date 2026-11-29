@@ -1,6 +1,5 @@
 import { WebsiteFilter } from "@prisma/client";
 import { InternalServerError, NotFoundError, QuotaExceededError } from "@core/errors";
-import { loadConfig } from "@core/config";
 import { IQueueService } from "@plugins/queue/queue.types";
 import { hostOf } from "./normalize";
 import { CampaignDetail, CampaignRepository, CampaignSummary } from "./campaign.repository";
@@ -8,7 +7,7 @@ import { CreateCampaignInput } from "./campaign.schemas";
 import { JobDispatcher } from "@features/jobs/job-dispatcher";
 import { CreditRepository } from "@features/billing/credit.repository";
 import { CreditService } from "@features/billing/credit.service";
-import { estimateStage1Cost } from "@features/billing/credit.types";
+import { estimateDiscoveryCost } from "@features/billing/credit.types";
 
 export class CampaignService {
   private readonly dispatcher: JobDispatcher;
@@ -102,12 +101,11 @@ export class CampaignService {
       );
     }
 
-    // 4. Calculate Stage 1 estimated reservation using shared estimation logic
-    const config = loadConfig();
-    const { totalCredits: estimatedCredits } = estimateStage1Cost({
+    // 4. Calculate Level 1 Discovery estimated reservation (1 credit per requested lead)
+    const { totalCredits: estimatedCredits } = estimateDiscoveryCost({
       maxLeads: existing.maxLeads,
-      maxPages: config.CRAWL_MAX_PAGES,
     });
+    const discoveryExpiresAt = new Date(Date.now() + 60 * 60 * 1000); // 1h TTL
 
     // 5. Create Job and reserve credits atomically in a single transaction
     let job: { id: string; status: string; attemptCount: number };
@@ -132,8 +130,9 @@ export class CampaignService {
             campaignId,
             runId: createdJob.id,
             jobId: createdJob.id,
+            expiresAt: discoveryExpiresAt,
           });
-          console.log(`[CampaignService.run] 💳 Reserved ${estimatedCredits} credits for run ${createdJob.id}`);
+          console.log(`[CampaignService.run] 💳 Reserved ${estimatedCredits} discovery credits for run ${createdJob.id}`);
 
           return createdJob;
         },

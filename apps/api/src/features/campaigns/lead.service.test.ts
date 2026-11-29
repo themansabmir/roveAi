@@ -379,6 +379,14 @@ describe("LeadService", () => {
         queuedJobs: 4,
       });
 
+      // Verify reserve was called with Level 2 + Level 3 cost: 2 * (1 + 2 + 5) = 16
+      expect(mockCreditService.reserve).toHaveBeenCalledWith(
+        expect.objectContaining({
+          estimatedCredits: 16,
+          batchId: expect.any(String),
+        })
+      );
+
       // Verify batch was created
       expect(mockPrisma.auditBatch.create).toHaveBeenCalledWith({
         data: expect.objectContaining({
@@ -388,6 +396,17 @@ describe("LeadService", () => {
           generateAiBrief: true,
         }),
       });
+
+      // Verify per-tool + brief CreditReservationItem rows were created (2*CRAWL + 2*AUDIT + 2*INTERPRET = 6)
+      expect(mockPrisma.creditReservationItem.createMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.arrayContaining([
+            expect.objectContaining({ leadId: "lead_1", kind: "CRAWL", credits: 1 }),
+            expect.objectContaining({ leadId: "lead_1", kind: "AUDIT", credits: 2 }),
+            expect.objectContaining({ leadId: "lead_1", kind: "INTERPRET", credits: 5 }),
+          ]),
+        })
+      );
 
       // Verify job rows created atomically via outbox pattern
       expect(mockAuditScheduler.createJobRows).toHaveBeenCalledWith(
@@ -401,6 +420,69 @@ describe("LeadService", () => {
         })
       );
       expect(mockAuditScheduler.dispatchJobs).toHaveBeenCalledWith(["j1", "j2", "j3", "j4"]);
+    });
+
+    it("retryFailedOnly skips already-COMPLETED tools and only reserves for failed tools", async () => {
+      (mockCreditService.reserve as any).mockClear();
+      mockPrisma.creditReservationItem.createMany.mockClear();
+
+      mockPrisma.campaignLead.findMany
+        .mockResolvedValueOnce([
+          { id: "lead_1", auditStatus: "PARTIALLY_COMPLETED" },
+          { id: "lead_2", auditStatus: "COMPLETED" },
+        ])
+        .mockResolvedValueOnce([
+          {
+            id: "lead_1",
+            business: { websiteUrl: "https://example.com" },
+            // Crawl succeeded, PSI failed -> only PERFORMANCE (2 cr) needed
+            audits: [
+              { module: "TECHNICAL_SEO", status: "COMPLETED" },
+              { module: "WEBSITE_EXPERIENCE", status: "COMPLETED" },
+              { module: "PERFORMANCE", status: "FAILED" },
+            ],
+          },
+          {
+            id: "lead_2",
+            business: { websiteUrl: "https://example.org" },
+            // Both succeeded -> skipped completely
+            audits: [
+              { module: "TECHNICAL_SEO", status: "COMPLETED" },
+              { module: "WEBSITE_EXPERIENCE", status: "COMPLETED" },
+              { module: "PERFORMANCE", status: "COMPLETED" },
+            ],
+          },
+        ]);
+
+      await auditService.runAudit(
+        "org_1",
+        "camp_1",
+        {
+          leadIds: ["lead_1", "lead_2"],
+          tools: ["CRAWL", "PERFORMANCE"],
+          retryFailedOnly: true,
+          generateAiBrief: false,
+        },
+        "user_1"
+      );
+
+      // Only lead_1's failed PSI (2 cr) should be reserved
+      expect(mockCreditService.reserve).toHaveBeenCalledWith(
+        expect.objectContaining({
+          estimatedCredits: 2,
+        })
+      );
+      expect(mockPrisma.creditReservationItem.createMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: [
+            expect.objectContaining({
+              leadId: "lead_1",
+              kind: "AUDIT",
+              credits: 2,
+            }),
+          ],
+        })
+      );
     });
 
     it("successfully triggers generateBriefs for owned leads", async () => {
@@ -421,7 +503,28 @@ describe("LeadService", () => {
         reservationId: "res_abc",
         unitsEstimated: 10,
       });
-      expect(mockAuditScheduler.scheduleAiBriefs).toHaveBeenCalledWith("camp_1", ["lead_1", "lead_2"]);
+      expect(mockAuditScheduler.scheduleAiBriefs).toHaveBeenCalledWith(
+        "camp_1",
+        ["lead_1", "lead_2"],
+        expect.any(String)
+      );
+    });
+
+    it("prevents duplicate generateBriefs when AI brief is already COMPLETED", async () => {
+      (mockAuditScheduler.scheduleAiBriefs as any).mockClear();
+      mockPrisma.campaignLead.findMany.mockResolvedValueOnce([
+        {
+          id: "lead_1",
+          auditStatus: "COMPLETED",
+          aiStatus: "COMPLETED",
+          business: { name: "Biz 1", websiteUrl: "https://example.com", websiteClass: "OWNED_SITE" },
+        },
+      ]);
+
+      const result = await auditService.generateBriefs("org_1", "camp_1", ["lead_1"], "user_1");
+      expect(result.queuedCount).toBe(0);
+      expect(result.skipped?.[0]?.reason).toContain("already been generated");
+      expect(mockAuditScheduler.scheduleAiBriefs).not.toHaveBeenCalled();
     });
   });
 });

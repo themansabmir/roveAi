@@ -1,4 +1,4 @@
-import { CreditReservationItemStatus, CreditTxKind, ReservationStatus } from "@prisma/client";
+import { CreditReservationItemStatus, CreditTxKind, JobKind, ReservationStatus } from "@prisma/client";
 import { BadRequestError } from "@core/errors";
 
 // Re-export shared billing constants and estimation functions
@@ -8,6 +8,9 @@ export {
   DEFAULT_CRAWL_MAX_PAGES,
   estimateStage1Cost,
   estimateStage2Cost,
+  estimateDiscoveryCost,
+  estimateAuditCost,
+  estimateBriefCost,
   computePreflightStatus,
 } from "@rove/billing-shared";
 export type {
@@ -15,6 +18,11 @@ export type {
   Stage1CostResult,
   Stage2CostInput,
   Stage2CostResult,
+  DiscoveryCostInput,
+  DiscoveryCostResult,
+  AuditToolKind,
+  AuditCostInput,
+  AuditCostResult,
   PreflightInput,
   PreflightStatus,
 } from "@rove/billing-shared";
@@ -40,6 +48,7 @@ export interface CreditReservationView {
   captured: number;
   uncovered: number;
   status: ReservationStatus;
+  expiresAt: Date | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -91,6 +100,7 @@ export interface ReserveCreditInput {
   jobId?: string;
   runId?: string;
   batchId?: string;
+  expiresAt?: Date;
 }
 
 export interface CommitCreditInput {
@@ -183,12 +193,64 @@ export interface Stage1EstimationView {
   };
 }
 
-/** Response view for POST /billing/estimate/stage2. */
+/** Response view for POST /billing/estimate/stage2 (Level 3 AI Briefs). */
 export interface Stage2EstimationView {
   estimation: {
     totalCredits: number;
     eligibleLeadCount: number;
     creditsPerBrief: number;
+  };
+  preflight: {
+    estimatedCredits: number;
+    availableCredits: number;
+    remainingAfter: number;
+    shortfall: number;
+    sufficient: boolean;
+    needsReconciliation: boolean;
+  };
+}
+
+/** Response view for POST /billing/estimate/discovery (Level 1 Discovery). */
+export interface DiscoveryEstimationView {
+  estimation: {
+    totalCredits: number;
+    breakdown: {
+      mapsRecords: number;
+      mapsCredits: number;
+      creditsPerLead: number;
+    };
+  };
+  preflight: {
+    estimatedCredits: number;
+    availableCredits: number;
+    remainingAfter: number;
+    shortfall: number;
+    sufficient: boolean;
+    needsReconciliation: boolean;
+  };
+  quota: {
+    limit: number;
+    used: number;
+    remaining: number;
+    requested: number;
+    sufficient: boolean;
+  };
+}
+
+/** Response view for POST /billing/estimate/audit (Level 2 Technical Audit). */
+export interface AuditEstimationView {
+  estimation: {
+    totalCredits: number;
+    breakdown: {
+      leadCount: number;
+      crawlRuns: number;
+      crawlCredits: number;
+      psiRuns: number;
+      psiCredits: number;
+      aiBriefCount: number;
+      aiBriefCredits: number;
+      creditsPerLead: number;
+    };
   };
   preflight: {
     estimatedCredits: number;
@@ -209,6 +271,7 @@ export interface CreditReservationItemView {
   reservationId: string;
   leadId: string;
   jobId: string | null;
+  kind: JobKind;
   credits: number;
   status: CreditReservationItemStatus;
   settledAt: Date | null;
@@ -220,6 +283,7 @@ export interface CreateReservationItemInput {
   reservationId: string;
   leadId: string;
   jobId?: string;
+  kind?: JobKind;
   credits: number;
 }
 
@@ -229,6 +293,7 @@ export interface Stage2ItemSettlementInput {
   batchId: string;
   leadId: string;
   jobId?: string;
+  kind?: JobKind;
 }
 
 export interface Stage2ItemReleaseInput {
@@ -237,7 +302,15 @@ export interface Stage2ItemReleaseInput {
   batchId: string;
   leadId: string;
   jobId?: string;
+  kind?: JobKind;
   reason?: string;
+}
+
+export interface DiscoverySettlementResult {
+  reservation: CreditReservationView;
+  actualCredits: number;
+  mapsCount: number;
+  refundedCredits: number;
 }
 
 export interface Stage2ItemSettlementResult {

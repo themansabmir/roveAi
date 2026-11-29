@@ -1,5 +1,5 @@
 import { useState } from "react"
-import { CREDIT_RATES, DEFAULT_CRAWL_MAX_PAGES } from "@rove/billing-shared"
+import { CREDIT_RATES } from "@rove/billing-shared"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@rove/ui/components/card"
 import { Skeleton } from "@rove/ui/components/skeleton"
 import { PageHeader } from "@/shared/ui/PageHeader"
@@ -69,8 +69,8 @@ export function BillingPage() {
             />
             <RateItem
               label="Website Crawl"
-              credits={CREDIT_RATES.WEBSITE_PAGE}
-              unit={`per page (up to ${DEFAULT_CRAWL_MAX_PAGES}/lead)`}
+              credits={CREDIT_RATES.CRAWL}
+              unit="fixed per website crawl"
             />
             <RateItem
               label="PageSpeed Audit"

@@ -148,6 +148,7 @@ export async function bulkUpdateLeads(
 export interface SelectiveAuditPayload {
   leadIds: string[]
   tools?: ("CRAWL" | "PERFORMANCE")[]
+  retryFailedOnly?: boolean
   generateAiBrief?: boolean
   aiBriefLeadIds?: string[]
   topNBriefsCount?: number

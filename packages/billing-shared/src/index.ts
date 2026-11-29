@@ -14,7 +14,9 @@
 export const CREDIT_RATES = {
   /** 1 credit per Google Maps record retrieved. */
   MAPS_RECORD: 1,
-  /** 1 credit per website page crawled (HTML text extraction). */
+  /** Fixed 1 credit per website crawl (regardless of pages crawled). */
+  CRAWL: 1,
+  /** @deprecated Kept for legacy Stage 1 & UsageEvent telemetry compatibility. */
   WEBSITE_PAGE: 1,
   /** 2 credits per PageSpeed Insights (Lighthouse) run. */
   LIGHTHOUSE_RUN: 2,
@@ -95,7 +97,110 @@ export function estimateStage1Cost(input: Stage1CostInput): Stage1CostResult {
 }
 
 // ---------------------------------------------------------------------------
-// Stage 2 Estimation — AI Brief Generation
+// Level 1 Estimation — Campaign Discovery Only
+// ---------------------------------------------------------------------------
+
+export interface DiscoveryCostInput {
+  /** Number of leads requested in the campaign (1–100). */
+  maxLeads: number;
+}
+
+export interface DiscoveryCostResult {
+  /** Total estimated credits for discovery (maxLeads × MAPS_RECORD). */
+  totalCredits: number;
+  breakdown: {
+    mapsRecords: number;
+    mapsCredits: number;
+    creditsPerLead: number;
+  };
+}
+
+/**
+ * Estimates credit cost for Level 1 (Discovery only).
+ * Formula: maxLeads × CREDIT_RATES.MAPS_RECORD (1 credit/lead).
+ */
+export function estimateDiscoveryCost(input: DiscoveryCostInput): DiscoveryCostResult {
+  const { maxLeads } = input;
+  const mapsCredits = maxLeads * CREDIT_RATES.MAPS_RECORD;
+  return {
+    totalCredits: mapsCredits,
+    breakdown: {
+      mapsRecords: maxLeads,
+      mapsCredits,
+      creditsPerLead: CREDIT_RATES.MAPS_RECORD,
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Level 2 Estimation — Selective Technical Audit (Crawl &/or PSI)
+// ---------------------------------------------------------------------------
+
+export type AuditToolKind = "CRAWL" | "PERFORMANCE";
+
+export interface AuditCostInput {
+  /** Number of eligible leads to audit. */
+  leadCount: number;
+  /** Tools selected for this audit (defaults to both CRAWL and PERFORMANCE). */
+  tools?: AuditToolKind[];
+  /** Explicit per-tool lead counts (used when retryFailedOnly filters out completed tools). */
+  crawlCount?: number;
+  psiCount?: number;
+  /** Optional number of AI briefs to generate alongside the audit (0 if none). */
+  aiBriefCount?: number;
+}
+
+export interface AuditCostResult {
+  /** Total estimated credits for the technical audit (+ optional briefs). */
+  totalCredits: number;
+  breakdown: {
+    leadCount: number;
+    crawlRuns: number;
+    crawlCredits: number;
+    psiRuns: number;
+    psiCredits: number;
+    aiBriefCount: number;
+    aiBriefCredits: number;
+    /** Effective cost per lead when all selected tools run on every lead. */
+    creditsPerLead: number;
+  };
+}
+
+/**
+ * Estimates credit cost for Level 2 (Selective Technical Audit).
+ * Fixed rates: CRAWL = 1 credit/lead, PERFORMANCE (PSI) = 2 credits/lead, optional BRIEF = 5 credits/lead.
+ */
+export function estimateAuditCost(input: AuditCostInput): AuditCostResult {
+  const tools = input.tools ?? ["CRAWL", "PERFORMANCE"];
+  const crawlRuns = input.crawlCount ?? (tools.includes("CRAWL") ? input.leadCount : 0);
+  const psiRuns = input.psiCount ?? (tools.includes("PERFORMANCE") ? input.leadCount : 0);
+  const aiBriefCount = input.aiBriefCount ?? 0;
+
+  const crawlCredits = crawlRuns * CREDIT_RATES.CRAWL;
+  const psiCredits = psiRuns * CREDIT_RATES.LIGHTHOUSE_RUN;
+  const aiBriefCredits = aiBriefCount * CREDIT_RATES.BRIEF;
+
+  const creditsPerLead =
+    (tools.includes("CRAWL") ? CREDIT_RATES.CRAWL : 0) +
+    (tools.includes("PERFORMANCE") ? CREDIT_RATES.LIGHTHOUSE_RUN : 0);
+
+  return {
+    totalCredits: crawlCredits + psiCredits + aiBriefCredits,
+    breakdown: {
+      leadCount: input.leadCount,
+      crawlRuns,
+      crawlCredits,
+      psiRuns,
+      psiCredits,
+      aiBriefCount,
+      aiBriefCredits,
+      creditsPerLead,
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Stage 2 / Level 3 Estimation — AI Brief Generation
 // ---------------------------------------------------------------------------
 
 export interface Stage2CostInput {
@@ -113,7 +218,7 @@ export interface Stage2CostResult {
 }
 
 /**
- * Estimates the total credit cost for a Stage 2 brief-generation batch.
+ * Estimates the total credit cost for a Stage 2 / Level 3 brief-generation batch.
  *
  * Formula: eligibleLeadCount × CREDIT_RATES.BRIEF
  */
@@ -125,6 +230,9 @@ export function estimateStage2Cost(input: Stage2CostInput): Stage2CostResult {
     creditsPerBrief: CREDIT_RATES.BRIEF,
   };
 }
+
+/** Alias for Level 3 brief estimation. */
+export const estimateBriefCost = estimateStage2Cost;
 
 // ---------------------------------------------------------------------------
 // Pre-flight Status — Checks sufficiency before committing

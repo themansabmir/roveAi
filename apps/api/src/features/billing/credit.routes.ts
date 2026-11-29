@@ -7,6 +7,8 @@ import { CreditRepository } from "./credit.repository";
 import { CreditService } from "./credit.service";
 import { createBillingController } from "./credit.controller";
 import {
+  EstimateAuditSchema,
+  EstimateDiscoverySchema,
   EstimateStage1Schema,
   EstimateStage2Schema,
   LedgerQuerySchema,
@@ -26,6 +28,8 @@ export function billingRouter(deps: { prisma: PrismaClient }): Router {
   router.get("/ledger", validate(LedgerQuerySchema, "query"), ctrl.getLedger);
   router.post("/estimate/stage1", validate(EstimateStage1Schema, "body"), ctrl.estimateStage1);
   router.post("/estimate/stage2", validate(EstimateStage2Schema, "body"), ctrl.estimateStage2);
+  router.post("/estimate/discovery", validate(EstimateDiscoverySchema, "body"), ctrl.estimateDiscovery);
+  router.post("/estimate/audit", validate(EstimateAuditSchema, "body"), ctrl.estimateAudit);
 
   return router;
 }

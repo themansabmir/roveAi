@@ -5,6 +5,8 @@ import { AuditJobPayload } from "@plugins/queue/queue.types";
 import { IObjectStorage } from "@plugins/storage/storage.types";
 import { JobPublisher } from "./audit-scheduler";
 import { PsiRepository } from "./psi.repository";
+import { CreditRepository } from "@features/billing/credit.repository";
+import { CreditService } from "@features/billing/credit.service";
 import { canonicalAuditUrl, startOfUtcDay } from "./url";
 
 export class PsiService {
@@ -27,8 +29,9 @@ export class PsiService {
     }
     if (claim !== "ready") return;
 
+    let outcome: "completed" | "cancelled";
     try {
-      await this.execute(payload);
+      outcome = await this.execute(payload);
     } catch (err) {
       const message = err instanceof Error ? err.message : "pagespeed failed";
       // Site is simply unreachable — record it immediately, don't retry.
@@ -37,6 +40,7 @@ export class PsiService {
         await this.writeUnreachable(payload, message);
         await this.repository.publishIfReady(this.queue, payload);
         await this.repository.finishJob(payload.jobId, "FAILED", message);
+        await this.settleOrReleasePsiItem("RELEASED", payload, message);
         return;
       }
       if (meta.retrycount >= meta.retrylimit) {
@@ -44,22 +48,61 @@ export class PsiService {
         await this.fail(payload, message);
         await this.repository.publishIfReady(this.queue, payload);
         await this.repository.finishJob(payload.jobId, "FAILED", message);
+        await this.settleOrReleasePsiItem("RELEASED", payload, message);
         return;
       }
       await this.repository.releaseJob(payload.jobId);
       throw err;
     }
+    if (outcome === "cancelled") {
+      await this.settleOrReleasePsiItem("RELEASED", payload, "Campaign cancelled");
+      return;
+    }
     console.log(`[PsiService.run] ✅ PSI completed for lead: ${payload.leadId}. Triggering publishIfReady()`);
     await this.repository.publishIfReady(this.queue, payload);
     await this.repository.finishJob(payload.jobId, "COMPLETED");
+    await this.settleOrReleasePsiItem("CAPTURED", payload);
   }
 
-  private async execute(payload: AuditJobPayload): Promise<void> {
+  private async settleOrReleasePsiItem(
+    mode: "CAPTURED" | "RELEASED",
+    payload: AuditJobPayload,
+    reason?: string
+  ): Promise<void> {
+    if (!payload.batchId || !this.repository.prisma) return;
+    try {
+      const creditService = new CreditService(new CreditRepository(this.repository.prisma));
+      if (mode === "CAPTURED") {
+        await creditService.settleStage2Item({
+          organizationId: payload.organizationId,
+          campaignId: payload.campaignId,
+          batchId: payload.batchId,
+          leadId: payload.leadId,
+          jobId: payload.jobId,
+          kind: "AUDIT",
+        });
+      } else {
+        await creditService.releaseStage2Item({
+          organizationId: payload.organizationId,
+          campaignId: payload.campaignId,
+          batchId: payload.batchId,
+          leadId: payload.leadId,
+          jobId: payload.jobId,
+          kind: "AUDIT",
+          reason,
+        });
+      }
+    } catch (err) {
+      console.warn(`[PsiService] ⚠️ Failed to settle/release credit item for lead ${payload.leadId}:`, err);
+    }
+  }
+
+  private async execute(payload: AuditJobPayload): Promise<"completed" | "cancelled"> {
     const lead = await this.repository.findLeadForPsi(payload.leadId);
     if (!lead || lead.campaign.status === "CANCELLED") {
       console.log(`[PsiService.execute] 🛑 Campaign lead missing or cancelled`);
       await this.repository.finishJob(payload.jobId, "CANCELLED");
-      return;
+      return "cancelled";
     }
 
     const reused = await this.reuseToday(payload);
@@ -87,7 +130,7 @@ export class PsiService {
           evidence: asRecord(finding.evidence),
         })),
       });
-      return;
+      return "completed";
     }
 
     console.log(`[PsiService.execute] 🌐 Calling Google PageSpeed Insights API (mobile) for: ${payload.url}`);
@@ -131,6 +174,7 @@ export class PsiService {
       payload.jobId
     );
     console.log(`[PsiService.execute] 📊 Recorded LIGHTHOUSE_RUN usage (+1)`);
+    return "completed";
   }
 
   private async fail(payload: AuditJobPayload, reason: string): Promise<void> {

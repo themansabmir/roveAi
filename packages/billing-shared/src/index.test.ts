@@ -4,6 +4,8 @@ import {
   DEFAULT_CRAWL_MAX_PAGES,
   estimateStage1Cost,
   estimateStage2Cost,
+  estimateDiscoveryCost,
+  estimateAuditCost,
   computePreflightStatus,
 } from "./index";
 
@@ -64,6 +66,68 @@ describe("estimateStage2Cost", () => {
   it("returns zero when no eligible leads", () => {
     const result = estimateStage2Cost({ eligibleLeadCount: 0 });
     expect(result.totalCredits).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Level 1 (Discovery) & Level 2 (Technical Audit) Estimation
+// ---------------------------------------------------------------------------
+
+describe("estimateDiscoveryCost", () => {
+  it("computes 1 credit per maxLead", () => {
+    const result = estimateDiscoveryCost({ maxLeads: 25 });
+    expect(result.totalCredits).toBe(25);
+    expect(result.breakdown).toEqual({
+      mapsRecords: 25,
+      mapsCredits: 25,
+      creditsPerLead: CREDIT_RATES.MAPS_RECORD,
+    });
+  });
+});
+
+describe("estimateAuditCost", () => {
+  it("uses fixed 1 credit for CRAWL and 2 credits for PERFORMANCE", () => {
+    expect(CREDIT_RATES.CRAWL).toBe(1);
+    const result = estimateAuditCost({ leadCount: 4 });
+    // 4 * (1 + 2) = 12
+    expect(result.totalCredits).toBe(12);
+    expect(result.breakdown).toEqual({
+      leadCount: 4,
+      crawlRuns: 4,
+      crawlCredits: 4,
+      psiRuns: 4,
+      psiCredits: 8,
+      aiBriefCount: 0,
+      aiBriefCredits: 0,
+      creditsPerLead: 3,
+    });
+  });
+
+  it("supports single-tool estimation (CRAWL only or PERFORMANCE only)", () => {
+    const crawlOnly = estimateAuditCost({ leadCount: 5, tools: ["CRAWL"] });
+    expect(crawlOnly.totalCredits).toBe(5);
+    expect(crawlOnly.breakdown.psiCredits).toBe(0);
+    expect(crawlOnly.breakdown.creditsPerLead).toBe(1);
+
+    const psiOnly = estimateAuditCost({ leadCount: 5, tools: ["PERFORMANCE"] });
+    expect(psiOnly.totalCredits).toBe(10);
+    expect(psiOnly.breakdown.crawlCredits).toBe(0);
+    expect(psiOnly.breakdown.creditsPerLead).toBe(2);
+  });
+
+  it("supports explicit per-tool counts and optional AI briefs", () => {
+    const result = estimateAuditCost({
+      leadCount: 3,
+      tools: ["CRAWL", "PERFORMANCE"],
+      crawlCount: 1,
+      psiCount: 2,
+      aiBriefCount: 2,
+    });
+    // 1*1 + 2*2 + 2*5 = 15
+    expect(result.totalCredits).toBe(15);
+    expect(result.breakdown.crawlCredits).toBe(1);
+    expect(result.breakdown.psiCredits).toBe(4);
+    expect(result.breakdown.aiBriefCredits).toBe(10);
   });
 });
 

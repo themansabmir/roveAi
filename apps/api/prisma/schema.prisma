@@ -1396,6 +1396,7 @@ model CreditReservation {
   uncovered      Int               @default(0)
   status         ReservationStatus @default(OPEN)
   idempotencyKey String            @unique @db.VarChar(255)
+  expiresAt      DateTime?         @db.Timestamptz
   createdAt      DateTime          @default(now()) @db.Timestamptz
   updatedAt      DateTime          @updatedAt @db.Timestamptz
 
@@ -1417,6 +1418,7 @@ model CreditReservationItem {
   reservationId String
   leadId        String
   jobId         String?
+  kind          JobKind                     @default(INTERPRET)
   credits       Int
   status        CreditReservationItemStatus @default(PENDING)
   settledAt     DateTime?                   @db.Timestamptz
@@ -1425,7 +1427,7 @@ model CreditReservationItem {
 
   reservation CreditReservation @relation(fields: [reservationId], references: [id], onDelete: Cascade)
 
-  @@unique([reservationId, leadId])
+  @@unique([reservationId, leadId, kind])
   @@index([reservationId, status])
   @@index([leadId])
   @@map("credit_reservation_item")

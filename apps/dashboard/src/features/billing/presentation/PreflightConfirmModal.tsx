@@ -13,7 +13,7 @@ import {
   DialogTitle,
 } from "@rove/ui/components/dialog"
 import { getErrorMessage } from "@/features/auth/domain/auth-error"
-import { useEstimateStage1, useEstimateStage2 } from "@/features/billing/application/useBilling"
+import { useEstimateDiscovery, useEstimateStage2 } from "@/features/billing/application/useBilling"
 
 export type PreflightModalTarget =
   | {
@@ -56,7 +56,7 @@ export function PreflightConfirmModal({
   const isStage1 = target?.mode === "stage1"
   const isStage2 = target?.mode === "stage2"
 
-  const stage1Query = useEstimateStage1(
+  const stage1Query = useEstimateDiscovery(
     organizationId,
     isStage1 ? target.maxLeads : 0,
     open && isStage1,
@@ -128,21 +128,13 @@ export function PreflightConfirmModal({
               {isStage1 && stage1Data ? (
                 <div className="rounded-lg border bg-muted/30 p-3.5 text-xs space-y-2">
                   <div className="flex items-center justify-between">
-                    <span className="font-semibold text-foreground">Stage 1 Worst-Case Breakdown</span>
+                    <span className="font-semibold text-foreground">Level 1 Discovery Breakdown</span>
                     <Badge variant="outline">Unused refunded</Badge>
                   </div>
                   <div className="space-y-1 text-muted-foreground">
                     <Row
-                      label={`Maps discovery (${stage1Data.estimation.breakdown.mapsRecords} leads × 1)`}
+                      label={`Maps discovery (${stage1Data.estimation.breakdown.mapsRecords} leads × ${stage1Data.estimation.breakdown.creditsPerLead})`}
                       value={`${stage1Data.estimation.breakdown.mapsCredits} cr`}
-                    />
-                    <Row
-                      label={`Website crawl (up to ${stage1Data.estimation.breakdown.websitePages} pages × 1)`}
-                      value={`${stage1Data.estimation.breakdown.crawlCredits} cr`}
-                    />
-                    <Row
-                      label={`PageSpeed audits (${stage1Data.estimation.breakdown.psiRuns} runs × 2)`}
-                      value={`${stage1Data.estimation.breakdown.psiCredits} cr`}
                     />
                   </div>
                   <div className="flex items-center justify-between border-t pt-2 text-sm font-semibold text-foreground">
