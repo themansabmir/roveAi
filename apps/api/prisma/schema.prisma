@@ -1385,28 +1385,51 @@ model CreditReservation {
   id             String            @id @default(cuid())
   organizationId String
   campaignId     String?
+  runId          String?           @db.VarChar(128)
+  batchId        String?           @db.VarChar(128)
   jobId          String?
   totalUnits     Decimal           @default(0) @db.Decimal(12, 2)
   committedUnits Decimal           @default(0) @db.Decimal(12, 2)
   releasedUnits  Decimal           @default(0) @db.Decimal(12, 2)
   estimated      Decimal           @default(0) @db.Decimal(12, 2)
   captured       Decimal           @default(0) @db.Decimal(12, 2)
+  uncovered      Int               @default(0)
   status         ReservationStatus @default(OPEN)
   idempotencyKey String?           @unique @db.VarChar(128)
   expiresAt      DateTime?         @db.Timestamptz
   createdAt      DateTime          @default(now()) @db.Timestamptz
   updatedAt      DateTime          @updatedAt @db.Timestamptz
 
-  organization Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  ledger       CreditLedger[]
-  auditBatch   AuditBatch?
-  items        ReservationItem[]
+  organization           Organization            @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  ledger                 CreditLedger[]
+  auditBatch             AuditBatch?
+  items                  ReservationItem[]
+  creditReservationItems CreditReservationItem[]
 
   @@index([organizationId, status, createdAt])
   @@index([campaignId, runId])
   @@index([batchId])
   @@index([jobId])
   @@map("credit_reservation")
+}
+
+model CreditReservationItem {
+  id            String                      @id @default(cuid())
+  reservationId String
+  leadId        String
+  jobId         String?
+  credits       Int
+  status        CreditReservationItemStatus @default(PENDING)
+  settledAt     DateTime?                   @db.Timestamptz
+  createdAt     DateTime                    @default(now()) @db.Timestamptz
+  updatedAt     DateTime                    @updatedAt @db.Timestamptz
+
+  reservation CreditReservation @relation(fields: [reservationId], references: [id], onDelete: Cascade)
+
+  @@unique([reservationId, leadId])
+  @@index([reservationId, status])
+  @@index([leadId])
+  @@map("credit_reservation_item")
 }
 
 model ReservationItem {

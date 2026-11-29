@@ -5,6 +5,8 @@ import { InterpretRepository } from "./interpret.repository";
 import { computeLeadScoreBreakdown } from "./scoring/lead-scoring";
 import { LeadScoreBreakdown } from "./scoring/score-types";
 import { CreditService } from "@features/credits/credit.service";
+import { CreditRepository } from "@features/billing/credit.repository";
+import { CreditService as BillingCreditService } from "@features/billing/credit.service";
 
 export { BriefDataSchema };
 export type { BriefData };
@@ -30,7 +32,13 @@ export class InterpretService {
       if (meta.retrycount >= meta.retrylimit) {
         console.error(`[InterpretService.run] ❌ Interpret terminal failure:`, err);
         await this.repository.finishJob(payload.jobId, "FAILED", msg);
-        if (this.repository.prisma) {
+        if (payload.batchId) {
+          await this.settleOrReleaseLeadItem(
+            "RELEASED",
+            payload,
+            `Stage 2 brief failed for lead ${payload.leadId}: ${msg.slice(0, 120)}`
+          );
+        } else if (this.repository.prisma) {
           const cs = new CreditService(this.repository.prisma);
           await cs.releaseLeadReport(payload.leadId, `AI interpretation failed: ${msg}`).catch(() => {});
         }
@@ -99,9 +107,71 @@ export class InterpretService {
 
     console.log(`[InterpretService.execute] ✅ Brief & LeadScore stored in DB for lead ${lead.id}`);
     await this.repository.finishJob(payload.jobId, "COMPLETED");
-    if (this.repository.prisma) {
+    if (payload.batchId) {
+      await this.settleOrReleaseLeadItem("CAPTURED", payload);
+    } else if (this.repository.prisma) {
       const cs = new CreditService(this.repository.prisma);
       await cs.settleLeadReport(lead.id, { reason: "Complete AI brief report generated" }).catch(() => {});
+    }
+  }
+
+  /**
+   * Phase D: Settles or releases an individual lead's Stage 2 reservation item immediately.
+   * Falls back to legacy batch-level settlement if the batch has no itemized rows.
+   */
+  private async settleOrReleaseLeadItem(
+    mode: "CAPTURED" | "RELEASED",
+    payload: AuditJobPayload,
+    reason?: string
+  ): Promise<void> {
+    if (!payload.batchId || !this.repository.prisma) return;
+    const creditRepo = new CreditRepository(this.repository.prisma);
+    const creditService = new BillingCreditService(creditRepo);
+
+    const result =
+      mode === "CAPTURED"
+        ? await creditService.settleStage2Item({
+            organizationId: payload.organizationId,
+            campaignId: payload.campaignId,
+            batchId: payload.batchId,
+            leadId: payload.leadId,
+            jobId: payload.jobId,
+          })
+        : await creditService.releaseStage2Item({
+            organizationId: payload.organizationId,
+            campaignId: payload.campaignId,
+            batchId: payload.batchId,
+            leadId: payload.leadId,
+            jobId: payload.jobId,
+            reason,
+          });
+
+    if (!result) {
+      // Legacy pre-Phase-D batch without CreditReservationItem rows
+      await this.checkBatchCompletion(payload.organizationId, payload.campaignId, payload.batchId);
+    }
+  }
+
+  private async checkBatchCompletion(
+    organizationId: string,
+    campaignId: string,
+    batchId: string
+  ): Promise<void> {
+    if (!this.repository.prisma) return;
+    const pendingCount = await this.repository.prisma.job.count({
+      where: {
+        organizationId,
+        batchId,
+        kind: "INTERPRET",
+        status: { in: ["PENDING", "PROCESSING"] },
+      },
+    });
+
+    if (pendingCount === 0) {
+      console.log(`[InterpretService] 🏆 All jobs in batch ${batchId} finished! Settling Stage 2...`);
+      const creditRepo = new CreditRepository(this.repository.prisma);
+      const creditService = new BillingCreditService(creditRepo);
+      await creditService.settleStage2({ organizationId, campaignId, batchId });
     }
   }
 

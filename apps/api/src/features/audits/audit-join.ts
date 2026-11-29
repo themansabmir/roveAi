@@ -1,5 +1,6 @@
 import { AuditModule, AuditStatus, Prisma, PrismaClient } from "@prisma/client";
 import { AuditJobPayload } from "@plugins/queue/queue.types";
+import { JobDispatcher } from "@features/jobs/job-dispatcher";
 import { JobPublisher } from "./audit-scheduler";
 import { campaignOutcome, leadAuditStatus, REQUIRED_MODULES } from "./join";
 import { computeLeadScoreBreakdown, persistLeadScore } from "./scoring/lead-scoring";
@@ -19,6 +20,7 @@ export async function publishIfReady(
   queueOrPayload: JobPublisher | AuditJobPayload,
   maybePayload?: AuditJobPayload
 ): Promise<void> {
+  const queue = maybePayload ? (queueOrPayload as JobPublisher) : undefined;
   const payload = (maybePayload ?? queueOrPayload) as AuditJobPayload;
   console.log(`[JoinBarrier.publishIfReady] 🔀 Evaluating lead completion for lead: ${payload.leadId} (jobId: ${payload.jobId})`);
   const { interpretJobId, interpretJobIds, completedReservations, settledLeadId } = await prisma.$transaction(async (tx) => {
@@ -279,16 +281,20 @@ export async function publishIfReady(
 
   // Dispatch top-N INTERPRET jobs (finalizer path)
   if (interpretJobIds.length > 0) {
-    const dispatcher = new JobDispatcher(prisma, queue);
-    for (const jobId of interpretJobIds) {
-      console.log(`[JoinBarrier.publishIfReady] 📤 Dispatching top-N interpret job ${jobId}`);
-      await dispatcher.dispatchJob(jobId);
+    if (queue) {
+      const dispatcher = new JobDispatcher(prisma, queue);
+      for (const jobId of interpretJobIds) {
+        console.log(`[JoinBarrier.publishIfReady] 📤 Dispatching top-N interpret job ${jobId}`);
+        await dispatcher.dispatchJob(jobId);
+      }
     }
     return;
   }
 
   if (!interpretJobId) return;
   console.log(`[JoinBarrier.publishIfReady] 📤 Dispatching downstream interpret job ${interpretJobId}`);
-  const dispatcher = new JobDispatcher(prisma, queue);
-  await dispatcher.dispatchJob(interpretJobId);
+  if (queue) {
+    const dispatcher = new JobDispatcher(prisma, queue);
+    await dispatcher.dispatchJob(interpretJobId);
+  }
 }

@@ -1,6 +1,5 @@
-import { useState } from "react"
+import { useState, useEffect } from "react"
 import { useParams } from "react-router-dom"
-import { toast } from "sonner"
 import {
   Check,
   Copy,
@@ -19,7 +18,7 @@ import {
 } from "lucide-react"
 import { useAuth } from "@/features/auth/application/useAuth"
 import {
-  useGenerateBriefs,
+  useGenerateLeadBrief,
   useSelectiveAudit,
   useUpdateLead,
 } from "@/features/campaigns/application/useCampaigns"
@@ -62,12 +61,13 @@ export function LeadBriefDrawer({
   const organizationId = me?.organization?.id ?? ""
   const updateMutation = useUpdateLead(organizationId, campaignId ?? "")
   const auditMutation = useSelectiveAudit(organizationId, campaignId ?? "")
-  const briefMutation = useGenerateBriefs(organizationId, campaignId ?? "")
+  const generateBriefMutation = useGenerateLeadBrief(organizationId, campaignId ?? "")
 
   const [copiedEmail, setCopiedEmail] = useState(false)
   const [copiedScript, setCopiedScript] = useState(false)
-  const [notesText, setNotesText] = useState("")
-  const [notesSaved, setNotesSaved] = useState(false)
+  const [notesDraft, setNotesDraft] = useState<{ leadId: string; text: string } | null>(null)
+  const [notesSavedLeadId, setNotesSavedLeadId] = useState<string | null>(null)
+  const [preflightOpen, setPreflightOpen] = useState(false)
   const [activities, setActivities] = useState<LeadActivityLogItem[]>([])
   const [loadingActivity, setLoadingActivity] = useState(false)
 
@@ -394,28 +394,12 @@ export function LeadBriefDrawer({
                     <CardContent className="space-y-3">
                       <Button
                         size="sm"
-                        disabled={briefMutation.isPending}
-                        onClick={() =>
-                          briefMutation.mutate(
-                            { leadIds: [lead.id] },
-                            {
-                              onSuccess: (result) => {
-                                if (result.queuedCount === 0) {
-                                  toast.warning(result.message || "0 briefs queued: Prospect is not eligible.")
-                                } else {
-                                  toast.success("Queued AI sales brief synthesis.")
-                                }
-                              },
-                              onError: (err) => {
-                                toast.error(err instanceof Error ? err.message : "Failed to queue brief")
-                              },
-                            }
-                          )
-                        }
+                        disabled={generateBriefMutation.isPending}
+                        onClick={() => setPreflightOpen(true)}
                         className="gap-1.5 font-semibold"
                       >
                         <Sparkles className="size-3.5" />
-                        {briefMutation.isPending ? "Queuing Brief..." : "Generate AI Sales Brief (5 RU)"}
+                        {generateBriefMutation.isPending ? "Queuing Brief..." : "Generate AI Sales Brief (5 credits)"}
                       </Button>
                     </CardContent>
                   </Card>

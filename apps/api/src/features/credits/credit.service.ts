@@ -727,9 +727,9 @@ export class CreditService {
     }
 
     const defaultPacks = [
-      { id: "pack_starter", name: "Starter Pack", credits: new Prisma.Decimal(100), priceCents: 4900, currency: "usd", sortOrder: 1 },
-      { id: "pack_growth", name: "Growth Pack", credits: new Prisma.Decimal(500), priceCents: 19900, currency: "usd", sortOrder: 2 },
-      { id: "pack_agency_pro", name: "Agency Pro Pack", credits: new Prisma.Decimal(2000), priceCents: 69900, currency: "usd", sortOrder: 3 },
+      { id: "pack_starter", code: "starter-pack", name: "Starter Pack", credits: new Prisma.Decimal(100), priceCents: 4900, currency: "usd", sortOrder: 1 },
+      { id: "pack_growth", code: "growth-pack", name: "Growth Pack", credits: new Prisma.Decimal(500), priceCents: 19900, currency: "usd", sortOrder: 2 },
+      { id: "pack_agency_pro", code: "agency-pro-pack", name: "Agency Pro Pack", credits: new Prisma.Decimal(2000), priceCents: 69900, currency: "usd", sortOrder: 3 },
     ];
 
     for (const p of defaultPacks) {

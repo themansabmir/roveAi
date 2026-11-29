@@ -81,6 +81,7 @@ export async function buildApp(): Promise<{ app: Express; registry: PluginRegist
   app.use("/api/organizations/:organizationId/campaigns", campaignsRouter({ prisma, queue: queuePlugin }));
   app.use("/api/organizations/:organizationId/tags", tagsRouter({ prisma }));
   app.use("/api/organizations/:organizationId/billing/credits", creditsRouter({ prisma }));
+  app.use("/api/organizations/:organizationId/billing", billingRouter({ prisma }));
   app.use(notFoundHandler());
   app.use(errorHandler());
 

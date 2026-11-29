@@ -10,6 +10,8 @@ import {
   deleteTag,
   downloadCampaignCsv,
   generateAiBriefs,
+  generateBulkBriefs,
+  generateLeadBrief,
   getCampaign,
   getCreditBalance,
   getCreditLedger,

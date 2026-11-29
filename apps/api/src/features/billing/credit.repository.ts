@@ -1,4 +1,13 @@
-import { CreditReservationItemStatus, Prisma, PrismaClient, ReservationStatus } from "@prisma/client";
+import {
+  CreditAccount,
+  CreditLedger,
+  CreditPack,
+  CreditReservation,
+  CreditReservationItemStatus,
+  Prisma,
+  PrismaClient,
+  ReservationStatus,
+} from "@prisma/client";
 import {
   CreateReservationItemInput,
   CreditAccountView,
@@ -11,13 +20,70 @@ import {
 
 export type DbClient = PrismaClient | Prisma.TransactionClient;
 
+function toAccountView(row: Pick<CreditAccount, "id" | "organizationId" | "balance" | "reserved" | "lifetimeGranted" | "updatedAt">): CreditAccountView {
+  return {
+    id: row.id,
+    organizationId: row.organizationId,
+    balance: Number(row.balance),
+    reserved: Number(row.reserved),
+    lifetimeGranted: Number(row.lifetimeGranted),
+    updatedAt: row.updatedAt,
+  };
+}
+
+function toReservationView(row: CreditReservation): CreditReservationView {
+  return {
+    id: row.id,
+    organizationId: row.organizationId,
+    campaignId: row.campaignId,
+    jobId: row.jobId,
+    runId: row.runId,
+    batchId: row.batchId,
+    idempotencyKey: row.idempotencyKey ?? "",
+    estimated: Number(row.estimated),
+    captured: Number(row.captured),
+    uncovered: row.uncovered,
+    status: row.status,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  };
+}
+
+function toLedgerView(row: CreditLedger): CreditLedgerView {
+  return {
+    id: row.id,
+    organizationId: row.organizationId,
+    kind: row.kind,
+    amount: Number(row.amount),
+    balanceAfter: Number(row.balanceAfter),
+    reservationId: row.reservationId,
+    usageEventId: row.usageEventId,
+    paymentId: row.paymentId,
+    reason: row.reason,
+    createdAt: row.createdAt,
+  };
+}
+
+function toPackView(row: Pick<CreditPack, "id" | "code" | "name" | "credits" | "priceCents" | "currency" | "sortOrder">): CreditPackView {
+  return {
+    id: row.id,
+    code: row.code,
+    name: row.name,
+    credits: Number(row.credits),
+    priceCents: row.priceCents,
+    currency: row.currency,
+    sortOrder: row.sortOrder,
+  };
+}
+
 export class CreditRepository {
   constructor(public readonly prisma: PrismaClient) { }
 
   async getAccount(organizationId: string, client: DbClient = this.prisma): Promise<CreditAccountView | null> {
-    return client.creditAccount.findUnique({
+    const row = await client.creditAccount.findUnique({
       where: { organizationId },
     });
+    return row ? toAccountView(row) : null;
   }
 
   /**
@@ -26,31 +92,33 @@ export class CreditRepository {
    * will block until this transaction commits or rolls back.
    */
   async getAccountForUpdate(tx: Prisma.TransactionClient, organizationId: string): Promise<CreditAccountView | null> {
-    const rows = await tx.$queryRaw<CreditAccountView[]>`
+    const rows = await tx.$queryRaw<CreditAccount[]>`
       SELECT "id", "organizationId", "balance", "reserved", "lifetimeGranted", "updatedAt"
       FROM "credit_account"
       WHERE "organizationId" = ${organizationId}
       FOR UPDATE
     `;
-    return rows[0] ?? null;
+    return rows[0] ? toAccountView(rows[0]) : null;
   }
 
   async findReservationByKey(
     idempotencyKey: string,
     client: DbClient = this.prisma
   ): Promise<CreditReservationView | null> {
-    return client.creditReservation.findUnique({
+    const row = await client.creditReservation.findUnique({
       where: { idempotencyKey },
     });
+    return row ? toReservationView(row) : null;
   }
 
   async findReservationById(
     reservationId: string,
     client: DbClient = this.prisma
   ): Promise<CreditReservationView | null> {
-    return client.creditReservation.findUnique({
+    const row = await client.creditReservation.findUnique({
       where: { id: reservationId },
     });
+    return row ? toReservationView(row) : null;
   }
 
   async findActiveReservationForRun(
@@ -59,7 +127,7 @@ export class CreditRepository {
     runId: string,
     client: DbClient = this.prisma
   ): Promise<CreditReservationView | null> {
-    return client.creditReservation.findFirst({
+    const row = await client.creditReservation.findFirst({
       where: {
         organizationId,
         campaignId,
@@ -67,6 +135,7 @@ export class CreditRepository {
         status: "OPEN",
       },
     });
+    return row ? toReservationView(row) : null;
   }
 
   async findActiveReservationForBatch(
@@ -75,7 +144,7 @@ export class CreditRepository {
     batchId: string,
     client: DbClient = this.prisma
   ): Promise<CreditReservationView | null> {
-    return client.creditReservation.findFirst({
+    const row = await client.creditReservation.findFirst({
       where: {
         organizationId,
         campaignId,
@@ -83,13 +152,31 @@ export class CreditRepository {
         status: "OPEN",
       },
     });
+    return row ? toReservationView(row) : null;
+  }
+
+  async findLatestReservationForBatch(
+    organizationId: string,
+    campaignId: string,
+    batchId: string,
+    client: DbClient = this.prisma
+  ): Promise<CreditReservationView | null> {
+    const row = await client.creditReservation.findFirst({
+      where: {
+        organizationId,
+        campaignId,
+        batchId,
+      },
+      orderBy: { createdAt: "desc" },
+    });
+    return row ? toReservationView(row) : null;
   }
 
   async createReservation(
     tx: Prisma.TransactionClient,
     input: ReserveCreditInput
   ): Promise<CreditReservationView> {
-    return tx.creditReservation.create({
+    const row = await tx.creditReservation.create({
       data: {
         organizationId: input.organizationId,
         idempotencyKey: input.idempotencyKey,
@@ -101,6 +188,7 @@ export class CreditRepository {
         batchId: input.batchId,
       },
     });
+    return toReservationView(row);
   }
 
   async updateReservation(
@@ -108,10 +196,11 @@ export class CreditRepository {
     reservationId: string,
     data: { status?: ReservationStatus; captured?: number; uncovered?: number }
   ): Promise<CreditReservationView> {
-    return tx.creditReservation.update({
+    const row = await tx.creditReservation.update({
       where: { id: reservationId },
       data,
     });
+    return toReservationView(row);
   }
 
   async updateAccount(
@@ -123,10 +212,11 @@ export class CreditRepository {
       lifetimeGranted?: number;
     }
   ): Promise<CreditAccountView> {
-    return tx.creditAccount.update({
+    const row = await tx.creditAccount.update({
       where: { organizationId },
       data,
     });
+    return toAccountView(row);
   }
 
   async appendLedger(
@@ -142,7 +232,7 @@ export class CreditRepository {
       paymentId?: string | null;
     }
   ): Promise<CreditLedgerView> {
-    return tx.creditLedger.create({
+    const row = await tx.creditLedger.create({
       data: {
         organizationId: data.organizationId,
         kind: data.kind,
@@ -154,6 +244,7 @@ export class CreditRepository {
         paymentId: data.paymentId ?? null,
       },
     });
+    return toLedgerView(row);
   }
 
   async getLedgerSum(organizationId: string, client: DbClient = this.prisma): Promise<number> {
@@ -161,7 +252,7 @@ export class CreditRepository {
       where: { organizationId },
       _sum: { amount: true },
     });
-    return aggregate._sum.amount ?? 0;
+    return Number(aggregate._sum.amount ?? 0);
   }
 
   /**
@@ -240,7 +331,7 @@ export class CreditRepository {
     take = 50,
     client: DbClient = this.prisma
   ): Promise<CreditReservationView[]> {
-    return client.creditReservation.findMany({
+    const rows = await client.creditReservation.findMany({
       where: {
         status: "OPEN",
         createdAt: { lt: olderThan },
@@ -248,6 +339,7 @@ export class CreditRepository {
       orderBy: { createdAt: "asc" },
       take,
     });
+    return rows.map(toReservationView);
   }
 
   /**
@@ -257,7 +349,7 @@ export class CreditRepository {
     tx: Prisma.TransactionClient,
     organizationId: string
   ): Promise<CreditReservationView[]> {
-    return tx.creditReservation.findMany({
+    const rows = await tx.creditReservation.findMany({
       where: {
         organizationId,
         status: "NEEDS_RECONCILIATION",
@@ -265,6 +357,7 @@ export class CreditRepository {
       },
       orderBy: { createdAt: "asc" },
     });
+    return rows.map(toReservationView);
   }
 
   /**
@@ -340,7 +433,7 @@ export class CreditRepository {
    * Lists active credit packs sorted by sortOrder.
    */
   async listActivePacks(client: DbClient = this.prisma): Promise<CreditPackView[]> {
-    return client.creditPack.findMany({
+    const rows = await client.creditPack.findMany({
       where: { active: true },
       orderBy: { sortOrder: "asc" },
       select: {
@@ -353,6 +446,7 @@ export class CreditRepository {
         sortOrder: true,
       },
     });
+    return rows.map(toPackView);
   }
 
   /**
@@ -372,7 +466,7 @@ export class CreditRepository {
       }),
       client.creditLedger.count({ where: { organizationId } }),
     ]);
-    return { items, total };
+    return { items: items.map(toLedgerView), total };
   }
 
   isUniqueViolation(err: unknown): boolean {

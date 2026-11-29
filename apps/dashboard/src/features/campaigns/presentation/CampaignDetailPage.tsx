@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react"
 import { Link, useParams } from "react-router-dom"
-import { ArrowLeft, Download } from "lucide-react"
+import { ArrowLeft, ChevronDown, Download } from "lucide-react"
 import { toast } from "sonner"
 import { getErrorMessage } from "@/features/auth/domain/auth-error"
 import { useAuth } from "@/features/auth/application/useAuth"
@@ -11,6 +11,7 @@ import {
   useCancelCampaign,
   useDownloadCsv,
   useGenerateBriefs,
+  useGenerateBulkBriefs,
   useRunCampaign,
   useSelectiveAudit,
   useTags,
@@ -42,6 +43,10 @@ import {
 import { ProspectTable } from "@/features/campaigns/presentation/ProspectTable"
 import { BulkActionBar } from "@/features/campaigns/presentation/BulkActionBar"
 import { AuditConfigModal } from "@/features/campaigns/presentation/AuditConfigModal"
+import {
+  PreflightConfirmModal,
+  type PreflightModalTarget,
+} from "@/features/billing/presentation/PreflightConfirmModal"
 
 export function CampaignDetailPage() {
   const { campaignId } = useParams()
@@ -73,6 +78,7 @@ export function CampaignDetailPage() {
   // Selection state for bulk operations
   const [selectedLeadIds, setSelectedLeadIds] = useState<Set<string>>(new Set())
   const [auditModalOpen, setAuditModalOpen] = useState(false)
+  const [preflightTarget, setPreflightTarget] = useState<PreflightModalTarget | null>(null)
 
   if (isLoading) {
     return <Skeleton className="h-48 w-full" />
@@ -274,29 +280,6 @@ export function CampaignDetailPage() {
         },
         onError: (err) => {
           toast.error(err instanceof Error ? err.message : "Failed to start technical audit")
-        },
-      }
-    )
-  }
-
-  const handleBulkGenerateBriefs = () => {
-    generateBriefsMutation.mutate(
-      {
-        leadIds: Array.from(selectedLeadIds),
-      },
-      {
-        onSuccess: (result) => {
-          setSelectedLeadIds(new Set())
-          if (result.queuedCount === 0) {
-            toast.warning(result.message || "0 briefs queued: Selected prospects are not eligible.")
-          } else if (result.skipped && result.skipped.length > 0) {
-            toast.info(result.message || `Queued ${result.queuedCount} brief(s).`)
-          } else {
-            toast.success(result.message || `Queued AI sales brief synthesis for ${result.queuedCount} prospect(s).`)
-          }
-        },
-        onError: (err) => {
-          toast.error(err instanceof Error ? err.message : "Failed to generate AI briefs")
         },
       }
     )
@@ -599,7 +582,7 @@ export function CampaignDetailPage() {
             organizationId={organizationId}
             target={preflightTarget}
             open={preflightTarget !== null}
-            onOpenChange={(open) => {
+            onOpenChange={(open: boolean) => {
               if (!open) setPreflightTarget(null)
             }}
             onConfirm={handleConfirmPreflight}

@@ -1,9 +1,11 @@
 import { NextFunction, Request, Response } from "express";
 import { BadRequestError, UnauthorizedError } from "@core/errors";
+import { JobDispatcher } from "@features/jobs/job-dispatcher";
 import { LeadService } from "./lead.service";
 import {
   bulkLeadsSchema,
   createTagSchema,
+  generateBriefSchema,
   generateBriefsSchema,
   leadsQuerySchema,
   selectiveAuditSchema,
@@ -96,7 +98,7 @@ export class LeadController {
   };
 
   // POST /campaigns/:campaignId/leads/generate-briefs
-  generateBriefs = async (req: Request, res: Response, next: NextFunction) => {
+  generateAiBriefs = async (req: Request, res: Response, next: NextFunction) => {
     try {
       const organizationId = requiredOrg(req);
       const campaignId = requiredParam(req, "campaignId");

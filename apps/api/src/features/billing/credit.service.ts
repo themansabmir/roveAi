@@ -555,14 +555,12 @@ export class CreditService {
       runId: string;
     }
   ): Promise<CreditReservationView | null> {
-    const reservation = await tx.creditReservation.findFirst({
-      where: {
-        organizationId: params.organizationId,
-        campaignId: params.campaignId,
-        runId: params.runId,
-        status: "OPEN",
-      },
-    });
+    const reservation = await this.repository.findActiveReservationForRun(
+      params.organizationId,
+      params.campaignId,
+      params.runId,
+      tx
+    );
 
     if (!reservation) {
       return null;
@@ -774,14 +772,12 @@ export class CreditService {
         const account = await this.repository.getAccountForUpdate(tx, params.organizationId);
         if (!account) throw new NotFoundError("Credit account not found.");
 
-        const reservation = await tx.creditReservation.findFirst({
-          where: {
-            organizationId: params.organizationId,
-            campaignId: params.campaignId,
-            batchId: params.batchId,
-          },
-          orderBy: { createdAt: "desc" },
-        });
+        const reservation = await this.repository.findLatestReservationForBatch(
+          params.organizationId,
+          params.campaignId,
+          params.batchId,
+          tx
+        );
         if (!reservation) {
           return null;
         }

@@ -1,8 +1,13 @@
-import { ForbiddenError, NotFoundError, ConflictError, BadRequestError } from "@core/errors";
+import { randomBytes } from "crypto";
+import { ForbiddenError, InternalServerError, NotFoundError, ConflictError, BadRequestError } from "@core/errors";
 import { AuditModule, Prisma, ProspectStatus } from "@prisma/client";
 import { CampaignRepository, LeadSummaryRow, LeadView, LeadsSummaryResult, TagView } from "./campaign.repository";
 import { BulkLeadsInput, LeadsQuery, UpdateLeadInput, SelectiveAuditInput } from "./lead.schemas";
 import { AuditScheduler } from "@features/audits/audit-scheduler";
+import { JobDispatcher } from "@features/jobs/job-dispatcher";
+import { CreditRepository as BillingCreditRepository } from "@features/billing/credit.repository";
+import { CreditService as BillingCreditService } from "@features/billing/credit.service";
+import { CREDIT_RATES, CreateReservationItemInput, estimateStage2Cost } from "@features/billing/credit.types";
 import { CreditService } from "../credits/credit.service";
 // ---------------------------------------------------------------------------
 // CSV injection sanitization: prefix dangerous chars with a tab
@@ -101,13 +106,24 @@ export function computeNextAction(lead: {
 // LeadService
 // ---------------------------------------------------------------------------
 export class LeadService {
+  private readonly auditScheduler?: AuditScheduler;
   private readonly creditService: CreditService;
+  private readonly billingCreditRepo: BillingCreditRepository;
+  private readonly billingCreditService: BillingCreditService;
 
   constructor(
     private readonly repository: CampaignRepository,
-    private readonly auditScheduler?: AuditScheduler,
+    auditSchedulerOrBillingService?: AuditScheduler | BillingCreditService,
     creditService?: CreditService
   ) {
+    if (auditSchedulerOrBillingService instanceof BillingCreditService) {
+      this.billingCreditService = auditSchedulerOrBillingService;
+      this.billingCreditRepo = new BillingCreditRepository(repository.prisma);
+    } else {
+      this.auditScheduler = auditSchedulerOrBillingService;
+      this.billingCreditRepo = new BillingCreditRepository(repository.prisma);
+      this.billingCreditService = new BillingCreditService(this.billingCreditRepo);
+    }
     this.creditService = creditService ?? new CreditService(repository.prisma);
   }
 
@@ -268,13 +284,68 @@ export class LeadService {
     dispatcher: JobDispatcher,
     clientBatchId?: string,
     force?: boolean
+  ): Promise<{ dispatched: number; skipped: number; batchId: string }>;
+  async generateBriefs(
+    organizationId: string,
+    campaignId: string,
+    leadIds: string[],
+    userId?: string
+  ): Promise<{
+    queuedCount: number;
+    reservationId?: string;
+    unitsEstimated?: number;
+    message: string;
+    skipped?: Array<{ leadId: string; reason: string }>;
+  }>;
+  async generateBriefs(
+    organizationId: string,
+    campaignId: string,
+    leadIds: string[],
+    dispatcherOrUserId?: JobDispatcher | string,
+    clientBatchId?: string,
+    force?: boolean
+  ): Promise<
+    | { dispatched: number; skipped: number; batchId: string }
+    | {
+        queuedCount: number;
+        reservationId?: string;
+        unitsEstimated?: number;
+        message: string;
+        skipped?: Array<{ leadId: string; reason: string }>;
+      }
+  > {
+    if (dispatcherOrUserId && typeof dispatcherOrUserId !== "string") {
+      return this.generateBriefsWithDispatcher(
+        organizationId,
+        campaignId,
+        leadIds,
+        dispatcherOrUserId,
+        clientBatchId,
+        force
+      );
+    }
+    return this.generateBriefsWithScheduler(
+      organizationId,
+      campaignId,
+      leadIds,
+      dispatcherOrUserId
+    );
+  }
+
+  private async generateBriefsWithDispatcher(
+    organizationId: string,
+    campaignId: string,
+    leadIds: string[],
+    dispatcher: JobDispatcher,
+    clientBatchId?: string,
+    force?: boolean
   ): Promise<{ dispatched: number; skipped: number; batchId: string }> {
     const prisma = this.repository.prisma;
 
     const { dispatched, skipped, batchId, jobsToDispatch } = await prisma.$transaction(
       async (tx) => {
         // 1. Wallet-first locking order — serializes concurrent brief-generation requests for this org
-        const account = await this.creditRepo.getAccountForUpdate(tx, organizationId);
+        const account = await this.billingCreditRepo.getAccountForUpdate(tx, organizationId);
         if (!account) {
           throw new InternalServerError(
             `Credit account not found for organization ${organizationId}. This indicates a workspace initialization error.`
@@ -327,7 +398,7 @@ export class LeadService {
           eligibleLeadCount: eligible.length,
         });
 
-        const reservation = await this.creditService.reserveInTx(tx, account, {
+        const reservation = await this.billingCreditService.reserveInTx(tx, account, {
           organizationId,
           campaignId,
           batchId: resolvedBatchId,
@@ -369,7 +440,7 @@ export class LeadService {
           dispatchedCount++;
         }
 
-        await this.creditRepo.createReservationItems(tx, reservationItems);
+        await this.billingCreditRepo.createReservationItems(tx, reservationItems);
 
         await tx.campaignLead.updateMany({
           where: { id: { in: eligible.map((l) => l.id) } },
@@ -710,7 +781,7 @@ export class LeadService {
     });
   }
 
-  async generateBriefs(
+  private async generateBriefsWithScheduler(
     organizationId: string,
     campaignId: string,
     leadIds: string[],

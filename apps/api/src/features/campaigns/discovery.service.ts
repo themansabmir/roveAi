@@ -163,7 +163,6 @@ export class DiscoveryService {
     return {
       organizationId: campaign.organizationId,
       campaignId: campaign.id,
-      runId,
       providerId,
       name,
       normalizedName: normalizeName(name),
