@@ -1,6 +1,8 @@
 import { AuditStatus, QualificationStatus, WebsiteClass } from "@prisma/client";
 import { MapsBusiness, MapsProvider, MapsQuotaError } from "@plugins/maps/maps.types";
 import { AuditScheduler } from "@features/audits/audit-scheduler";
+import { CreditRepository } from "@features/billing/credit.repository";
+import { CreditService } from "@features/billing/credit.service";
 import { CampaignRepository, DiscoveryCampaign, SaveLeadInput } from "./campaign.repository";
 import { classifyWebsite, exclusionMatches, normalizeName, normalizePhone } from "./normalize";
 import { expandQueries } from "./queries";
@@ -46,6 +48,7 @@ export class DiscoveryService {
     if (campaign.status === "CANCELLED") {
       console.log(`[DiscoveryService.discover] 🛑 Campaign ${campaignId} is cancelled`);
       await this.repository.setJobStatus(jobId, "CANCELLED");
+      await this.settleDiscoveryRun(campaign.organizationId, campaignId, jobId);
       return;
     }
 
@@ -54,6 +57,7 @@ export class DiscoveryService {
     const started = await this.repository.markDiscovering(campaignId);
     if (!started) {
       await this.repository.setJobStatus(jobId, "CANCELLED");
+      await this.settleDiscoveryRun(campaign.organizationId, campaignId, jobId);
       return;
     }
     console.log(`[DiscoveryService.discover] 🔄 Campaign status -> DISCOVERING`);
@@ -68,6 +72,7 @@ export class DiscoveryService {
         if (status === "CANCELLED" || status == null) {
           console.log(`[DiscoveryService.discover] 🛑 Campaign cancelled while querying`);
           await this.repository.setJobStatus(jobId, "CANCELLED");
+          await this.settleDiscoveryRun(campaign.organizationId, campaignId, jobId);
           return;
         }
         if (saved >= campaign.maxLeads) {
@@ -88,7 +93,7 @@ export class DiscoveryService {
         }
 
         if (candidateInputs.length > 0) {
-          const insertedCount = await this.repository.saveLeadsBatch(candidateInputs);
+          const insertedCount = await this.repository.saveLeadsBatch(candidateInputs, jobId);
           saved += insertedCount;
           console.log(`[DiscoveryService.discover] ✅ Batch saved ${insertedCount} leads (total saved: ${saved}/${campaign.maxLeads})`);
         }
@@ -97,12 +102,14 @@ export class DiscoveryService {
       if (saved > 0) {
         await this.repository.setCampaignStatus(campaignId, "PAUSED");
         await this.repository.setJobStatus(jobId, "COMPLETED");
+        await this.settleDiscoveryRun(campaign.organizationId, campaignId, jobId);
         console.warn(`[DiscoveryService.discover] ⚠️ Discovery paused after saving ${saved} leads:`, err);
         return;
       }
       if (meta.retrycount >= meta.retrylimit) {
         await this.repository.setCampaignStatus(campaignId, "FAILED");
         await this.repository.setJobStatus(jobId, "FAILED");
+        await this.settleDiscoveryRun(campaign.organizationId, campaignId, jobId);
         console.error(`[DiscoveryService.discover] ❌ Discovery failed before saving leads:`, err);
         return;
       }
@@ -112,6 +119,8 @@ export class DiscoveryService {
     console.log(`[DiscoveryService.discover] 🏁 Discovery finished with ${saved}/${campaign.maxLeads} leads saved.`);
     await this.repository.setJobStatus(jobId, "COMPLETED");
     console.log(`[DiscoveryService.discover] ✨ DISCOVER Job ${jobId} status -> COMPLETED`);
+
+    await this.settleDiscoveryRun(campaign.organizationId, campaignId, jobId);
 
     const status = await this.repository.campaignStatus(campaignId);
     if (status === "DISCOVERING") {
@@ -134,16 +143,40 @@ export class DiscoveryService {
       if (err instanceof MapsQuotaError || saved > 0) {
         await this.repository.setCampaignStatus(campaign.id, "PAUSED");
         await this.repository.setJobStatus(jobId, "COMPLETED");
+        await this.settleDiscoveryRun(campaign.organizationId, campaign.id, jobId);
         console.warn({ err, campaignId: campaign.id }, "Discovery paused");
         return null;
       }
       if (meta.retrycount >= meta.retrylimit) {
         await this.repository.setCampaignStatus(campaign.id, "FAILED");
         await this.repository.setJobStatus(jobId, "FAILED");
+        await this.settleDiscoveryRun(campaign.organizationId, campaign.id, jobId);
         console.error({ err, campaignId: campaign.id }, "Discovery failed before any lead was saved");
         return null;
       }
       throw err;
+    }
+  }
+
+  private async settleDiscoveryRun(
+    organizationId: string,
+    campaignId: string,
+    runId: string
+  ): Promise<void> {
+    try {
+      const creditService = new CreditService(new CreditRepository(this.repository.prisma));
+      const settlement = await creditService.settleDiscovery({
+        organizationId,
+        campaignId,
+        runId,
+      });
+      if (settlement) {
+        console.log(
+          `[DiscoveryService] 💳 Settled Discovery run ${runId}: charged ${settlement.actualCredits} cr (${settlement.mapsCount} leads), refunded ${settlement.refundedCredits} cr`
+        );
+      }
+    } catch (err) {
+      console.warn(`[DiscoveryService] ⚠️ Failed to settle discovery credits for run ${runId}:`, err);
     }
   }
 
@@ -163,7 +196,6 @@ export class DiscoveryService {
     return {
       organizationId: campaign.organizationId,
       campaignId: campaign.id,
-      runId,
       providerId,
       name,
       normalizedName: normalizeName(name),

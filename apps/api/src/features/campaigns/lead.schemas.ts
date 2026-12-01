@@ -77,6 +77,7 @@ export const auditToolValues = ["CRAWL", "PERFORMANCE"] as const;
 export const selectiveAuditSchema = z.object({
   leadIds: z.array(z.string()).min(1).max(200),
   tools: z.array(z.enum(auditToolValues)).min(1).default(["CRAWL", "PERFORMANCE"]),
+  retryFailedOnly: z.boolean().default(false),
   generateAiBrief: z.boolean().default(false),
   aiBriefLeadIds: z.array(z.string()).max(200).optional(),
   topNBriefsCount: z.number().int().min(1).max(100).optional(),

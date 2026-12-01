@@ -101,6 +101,7 @@ describe("audit-join — Batch Scoping & Join Barrier", () => {
           });
         }),
         findMany: vi.fn().mockResolvedValue([]),
+        updateMany: vi.fn().mockResolvedValue({ count: 0 }),
       },
       campaign: { updateMany: vi.fn().mockResolvedValue({ count: 1 }) },
       job: {

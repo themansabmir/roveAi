@@ -10,25 +10,26 @@
 import { PrismaClient } from "@prisma/client";
 import { logger } from "@core/logger";
 import { IQueuePublisher, JobDispatcher } from "./job-dispatcher";
-import { CreditService } from "../credits/credit.service";
+import { CreditRepository } from "@features/billing/credit.repository";
+import { CreditService } from "@features/billing/credit.service";
 
 export type OutboxQueuePublisher = IQueuePublisher;
 
 export async function runOutboxSweep(
   prisma: PrismaClient,
   queue: OutboxQueuePublisher
-): Promise<{ dispatched: number; totalCandidates: number; reconciledCredits?: { committed: number; released: number } }> {
+): Promise<{ dispatched: number; totalCandidates: number; reconciledCredits?: { recoveredCount: number } }> {
   logger.info("outbox-sweep: starting sweep");
   const dispatcher = new JobDispatcher(prisma, queue);
   const result = await dispatcher.sweep();
 
   // Reservation TTL Sweeper: auto-refund unspent credits from dead/expired reservations
-  let reconciledCredits: { committed: number; released: number } | undefined;
+  let reconciledCredits: { recoveredCount: number } | undefined;
   try {
-    const creditService = new CreditService(prisma);
-    reconciledCredits = await creditService.reconcileStaleReservations(30);
-    if (reconciledCredits.committed > 0 || reconciledCredits.released > 0) {
-      logger.info(reconciledCredits, "outbox-sweep: reconciled stale credit reservations");
+    const creditService = new CreditService(new CreditRepository(prisma));
+    reconciledCredits = await creditService.recoverStaleReservations(24);
+    if (reconciledCredits.recoveredCount > 0) {
+      logger.info(reconciledCredits, "outbox-sweep: recovered stale credit reservations");
     }
   } catch (err) {
     logger.warn({ err }, "outbox-sweep: credit reconciliation error");

@@ -147,7 +147,8 @@ export class AuditScheduler {
 
   async scheduleAiBriefs(
     campaignId: string,
-    leadIds: string[]
+    leadIds: string[],
+    batchId?: string
   ): Promise<{ queuedCount: number; skippedLeads: Array<{ leadId: string; reason: string }> }> {
     const campaign = await this.prisma.campaign.findUniqueOrThrow({ where: { id: campaignId } });
     
@@ -183,7 +184,7 @@ export class AuditScheduler {
         where: { id: lead.id },
         data: { aiStatus: "PENDING" },
       });
-      await this.ensureJob(campaignId, campaign.organizationId, lead.id, "INTERPRET");
+      await this.ensureJob(campaignId, campaign.organizationId, lead.id, "INTERPRET", batchId);
       queuedCount += 1;
     }
     return { queuedCount, skippedLeads };
@@ -203,16 +204,25 @@ export class AuditScheduler {
     leads: Array<{ id: string; business: { websiteUrl: string | null } }>,
     opts: {
       tools: ("CRAWL" | "PERFORMANCE")[];
+      perLeadTools?: Map<string, ("CRAWL" | "PERFORMANCE")[]>;
+      batchId?: string;
       generateAiBrief?: boolean;
       aiBriefLeadIds?: string[];
     }
-  ): Promise<{ jobIds: string[]; scheduledLeads: number }> {
-    const toolsToRun = opts.tools;
+  ): Promise<{
+    jobIds: string[];
+    scheduledLeads: number;
+    createdJobs: Array<{ id: string; leadId: string; kind: "CRAWL" | "AUDIT" }>;
+  }> {
     const jobIds: string[] = [];
+    const createdJobs: Array<{ id: string; leadId: string; kind: "CRAWL" | "AUDIT" }> = [];
     let scheduledLeads = 0;
 
     for (const lead of leads) {
       if (!lead.business.websiteUrl) continue;
+
+      const toolsToRun = opts.perLeadTools?.get(lead.id) ?? opts.tools;
+      if (toolsToRun.length === 0) continue;
 
       // Determine AI status
       let desiredAiStatus: "QUEUED" | "NOT_REQUESTED" | undefined;
@@ -239,11 +249,21 @@ export class AuditScheduler {
         });
         if (!existing || existing.dispatchedAt || existing.status === "COMPLETED" || existing.status === "CANCELLED") {
           const job = await tx.job.create({
-            data: { campaignId, organizationId, leadId: lead.id, kind: "CRAWL", status: "PENDING", dispatchedAt: null },
+            data: {
+              campaignId,
+              organizationId,
+              leadId: lead.id,
+              batchId: opts.batchId ?? null,
+              kind: "CRAWL",
+              status: "PENDING",
+              dispatchedAt: null,
+            },
           });
           jobIds.push(job.id);
+          createdJobs.push({ id: job.id, leadId: lead.id, kind: "CRAWL" });
         } else {
           jobIds.push(existing.id);
+          createdJobs.push({ id: existing.id, leadId: lead.id, kind: "CRAWL" });
         }
       }
 
@@ -255,18 +275,28 @@ export class AuditScheduler {
         });
         if (!existing || existing.dispatchedAt || existing.status === "COMPLETED" || existing.status === "CANCELLED") {
           const job = await tx.job.create({
-            data: { campaignId, organizationId, leadId: lead.id, kind: "AUDIT", status: "PENDING", dispatchedAt: null },
+            data: {
+              campaignId,
+              organizationId,
+              leadId: lead.id,
+              batchId: opts.batchId ?? null,
+              kind: "AUDIT",
+              status: "PENDING",
+              dispatchedAt: null,
+            },
           });
           jobIds.push(job.id);
+          createdJobs.push({ id: job.id, leadId: lead.id, kind: "AUDIT" });
         } else {
           jobIds.push(existing.id);
+          createdJobs.push({ id: existing.id, leadId: lead.id, kind: "AUDIT" });
         }
       }
 
       scheduledLeads += 1;
     }
 
-    return { jobIds, scheduledLeads };
+    return { jobIds, scheduledLeads, createdJobs };
   }
 
   /**
@@ -285,7 +315,8 @@ export class AuditScheduler {
     campaignId: string,
     organizationId: string,
     leadId: string,
-    kind: JobKind
+    kind: JobKind,
+    batchId?: string
   ): Promise<void> {
     let job = await this.prisma.job.findFirst({
       where: { campaignId, leadId, kind, status: { in: ["PENDING", "PROCESSING"] } },
@@ -293,9 +324,14 @@ export class AuditScheduler {
     });
     if (!job) {
       job = await this.prisma.job.create({
-        data: { campaignId, organizationId, leadId, kind, status: "PENDING" },
+        data: { campaignId, organizationId, leadId, batchId: batchId ?? null, kind, status: "PENDING" },
       });
       console.log(`[AuditScheduler.ensureJob] 📋 Created ${kind} Job row: ${job.id} for lead: ${leadId}`);
+    } else if (batchId && !job.batchId) {
+      job = await this.prisma.job.update({
+        where: { id: job.id },
+        data: { batchId },
+      });
     }
     if (job.dispatchedAt || job.status === "COMPLETED" || job.status === "CANCELLED") return;
     console.log(`[AuditScheduler.ensureJob] 📤 Dispatching ${kind} job ${job.id} for lead ${leadId}`);

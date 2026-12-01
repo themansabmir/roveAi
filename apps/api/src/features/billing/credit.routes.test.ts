@@ -306,4 +306,104 @@ describe("Billing HTTP Routes", () => {
       .send({ campaignId: "camp_1", leadIds: [] });
     expect(res.status).toBe(400);
   });
+
+  it("POST /estimate/discovery returns 1 credit per lead and quota status", async () => {
+    const app = createTestApp({ orgIds: ["org_1"] });
+    const res = await request(app)
+      .post("/api/organizations/org_1/billing/estimate/discovery")
+      .send({ maxLeads: 15 });
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.estimation).toEqual({
+      totalCredits: 15,
+      breakdown: {
+        mapsRecords: 15,
+        mapsCredits: 15,
+        creditsPerLead: 1,
+      },
+    });
+    expect(res.body.data.preflight.sufficient).toBe(true);
+    expect(res.body.data.preflight.remainingAfter).toBe(105);
+    expect(res.body.data.quota.sufficient).toBe(true);
+  });
+
+  it("POST /estimate/audit computes Crawl (1 cr) + PSI (2 cr) and handles retryFailedOnly", async () => {
+    const app = createTestApp({
+      orgIds: ["org_1"],
+      prisma: {
+        creditAccount: {
+          findUnique: vi.fn().mockResolvedValue({
+            id: "ca_1",
+            organizationId: "org_1",
+            balance: 120,
+            reserved: 0,
+            lifetimeGranted: 200,
+            updatedAt: new Date(),
+          }),
+        },
+        creditReservation: {
+          aggregate: vi.fn().mockResolvedValue({ _sum: { uncovered: 0 } }),
+        },
+        campaignLead: {
+          count: vi.fn().mockResolvedValue(2),
+          findMany: vi.fn().mockResolvedValue([
+            {
+              id: "lead_1",
+              // Crawl passed, PSI failed -> only PSI (2 cr) needed
+              audits: [
+                { module: "TECHNICAL_SEO", status: "COMPLETED" },
+                { module: "WEBSITE_EXPERIENCE", status: "COMPLETED" },
+                { module: "PERFORMANCE", status: "FAILED" },
+              ],
+            },
+            {
+              id: "lead_2",
+              // Crawl failed, PSI passed -> only Crawl (1 cr) needed
+              audits: [
+                { module: "TECHNICAL_SEO", status: "FAILED" },
+                { module: "WEBSITE_EXPERIENCE", status: "FAILED" },
+                { module: "PERFORMANCE", status: "COMPLETED" },
+              ],
+            },
+            {
+              id: "lead_3",
+              // Both passed -> 0 cr needed
+              audits: [
+                { module: "TECHNICAL_SEO", status: "COMPLETED" },
+                { module: "WEBSITE_EXPERIENCE", status: "COMPLETED" },
+                { module: "PERFORMANCE", status: "COMPLETED" },
+              ],
+            },
+          ]),
+        },
+      },
+    });
+
+    const res = await request(app)
+      .post("/api/organizations/org_1/billing/estimate/audit")
+      .send({
+        campaignId: "camp_1",
+        leadIds: ["lead_1", "lead_2", "lead_3"],
+        tools: ["CRAWL", "PERFORMANCE"],
+        retryFailedOnly: true,
+      });
+
+    expect(res.status).toBe(200);
+    // 1 crawl (1 cr) + 1 PSI (2 cr) = 3 cr total across 2 eligible leads
+    expect(res.body.data.estimation).toEqual({
+      totalCredits: 3,
+      breakdown: {
+        leadCount: 2,
+        crawlRuns: 1,
+        crawlCredits: 1,
+        psiRuns: 1,
+        psiCredits: 2,
+        aiBriefCount: 0,
+        aiBriefCredits: 0,
+        creditsPerLead: 3,
+      },
+    });
+    expect(res.body.data.preflight.sufficient).toBe(true);
+    expect(res.body.data.preflight.remainingAfter).toBe(117);
+  });
 });

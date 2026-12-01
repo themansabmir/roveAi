@@ -10,6 +10,8 @@ import {
   deleteTag,
   downloadCampaignCsv,
   generateAiBriefs,
+  generateBulkBriefs,
+  generateLeadBrief,
   getCampaign,
   getCreditBalance,
   getCreditLedger,
@@ -51,7 +53,20 @@ export function useCampaign(organizationId: string, campaignId: string) {
     queryKey: detailKey(organizationId, campaignId),
     queryFn: () => getCampaign(organizationId, campaignId),
     enabled: organizationId.length > 0 && campaignId.length > 0,
-    refetchInterval: (query) => (query.state.data && isActiveRun(query.state.data.status) ? 2000 : false),
+    refetchInterval: (query) => {
+      const data = query.state.data
+      if (!data) return false
+      if (isActiveRun(data.status)) return 2000
+      const hasInFlightLeads = data.leads.some(
+        (l) =>
+          l.auditStatus === "PENDING" ||
+          l.auditStatus === "QUEUED" ||
+          l.auditStatus === "RUNNING" ||
+          l.aiStatus === "PENDING" ||
+          l.aiStatus === "QUEUED",
+      )
+      return hasInFlightLeads ? 2000 : false
+    },
   })
 }
 
@@ -193,7 +208,13 @@ export function useSelectiveAudit(organizationId: string, campaignId: string) {
   return useMutation({
     mutationFn: (payload: SelectiveAuditPayload) => runSelectiveAudit(organizationId, campaignId, payload),
     onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: detailKey(organizationId, campaignId) })
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: detailKey(organizationId, campaignId) }),
+        queryClient.invalidateQueries({ queryKey: ["audit-batches", organizationId, campaignId] }),
+        queryClient.invalidateQueries({ queryKey: billingBalanceKey(organizationId) }),
+        queryClient.invalidateQueries({ queryKey: billingLedgerKey(organizationId) }),
+        queryClient.invalidateQueries({ queryKey: ["credit-balance", organizationId] }),
+      ])
     },
   })
 }
@@ -203,7 +224,13 @@ export function useGenerateBriefs(organizationId: string, campaignId: string) {
   return useMutation({
     mutationFn: (payload: GenerateBriefsPayload) => generateAiBriefs(organizationId, campaignId, payload),
     onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: detailKey(organizationId, campaignId) })
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: detailKey(organizationId, campaignId) }),
+        queryClient.invalidateQueries({ queryKey: ["audit-batches", organizationId, campaignId] }),
+        queryClient.invalidateQueries({ queryKey: billingBalanceKey(organizationId) }),
+        queryClient.invalidateQueries({ queryKey: billingLedgerKey(organizationId) }),
+        queryClient.invalidateQueries({ queryKey: ["credit-balance", organizationId] }),
+      ])
     },
   })
 }
@@ -213,7 +240,12 @@ export function useAuditBatches(organizationId: string, campaignId: string) {
     queryKey: ["audit-batches", organizationId, campaignId],
     queryFn: () => listAuditBatches(organizationId, campaignId),
     enabled: organizationId.length > 0 && campaignId.length > 0,
-    refetchInterval: 3000,
+    refetchInterval: (query) => {
+      const batches = query.state.data
+      if (!batches) return false
+      const hasActive = batches.some((b) => b.status === "PROCESSING" || b.status === "PENDING")
+      return hasActive ? 2000 : false
+    },
   })
 }
 

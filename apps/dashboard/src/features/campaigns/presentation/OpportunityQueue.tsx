@@ -21,8 +21,9 @@ type Filter = "all" | "ready" | "low"
 
 export function OpportunityQueue({ leads }: { leads: CampaignLead[] }) {
   const [filter, setFilter] = useState<Filter>("all")
-  const [activeLead, setActiveLead] = useState<CampaignLead | null>(null)
+  const [activeLeadId, setActiveLeadId] = useState<string | null>(null)
   const [open, setOpen] = useState(false)
+  const activeLead = activeLeadId ? (leads.find((l) => l.id === activeLeadId) ?? null) : null
 
   const scored = useMemo(
     () =>
@@ -45,7 +46,7 @@ export function OpportunityQueue({ leads }: { leads: CampaignLead[] }) {
   })
 
   const openLead = (lead: CampaignLead) => {
-    setActiveLead(lead)
+    setActiveLeadId(lead.id)
     setOpen(true)
   }
 

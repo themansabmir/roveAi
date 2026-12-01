@@ -1,5 +1,5 @@
 import { useState } from "react"
-import { CheckSquare, Download, Bookmark, Archive, X, Play, Sparkles } from "lucide-react"
+import { CheckSquare, Download, Bookmark, Archive, X, Play, Sparkles, ChevronDown } from "lucide-react"
 import { Button } from "@rove/ui/components/button"
 import {
   DropdownMenu,
@@ -28,7 +28,7 @@ export function BulkActionBar({
   onToggleSave: (save: boolean) => void
   onToggleArchive: (archive: boolean) => void
   onAddTag: (tagId: string) => void
-  onExportSelected: () => void
+  onExportSelected: (type?: "audit" | "briefs" | "full") => void
   onRequestAudit?: () => void
   onRequestBriefs?: () => void
   availableTags: TagItem[]
@@ -109,19 +109,6 @@ export function BulkActionBar({
           Save
         </Button>
 
-        {onGenerateBriefs && (
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={isPending}
-            onClick={onGenerateBriefs}
-            className="h-8 gap-1 px-2.5 text-xs font-medium text-primary hover:text-primary"
-          >
-            <Sparkles className="size-3.5" />
-            Generate AI Briefs ({selectedCount})
-          </Button>
-        )}
-
         <Button
           variant="outline"
           size="sm"
@@ -160,16 +147,40 @@ export function BulkActionBar({
           </Button>
         )}
 
-        <Button
-          variant="outline"
-          size="sm"
-          disabled={isPending}
-          onClick={onExportSelected}
-          className="h-8 gap-1 px-2.5 text-xs font-medium text-primary hover:text-primary"
-        >
-          <Download className="size-3.5" />
-          Export CSV
-        </Button>
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={isPending}
+              className="h-8 gap-1 px-2.5 text-xs font-medium text-primary hover:text-primary"
+            >
+              <Download className="size-3.5" />
+              Export ({selectedCount})
+              <ChevronDown className="size-3 opacity-60" />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end" className="w-56">
+            <DropdownMenuItem
+              onClick={() => onExportSelected("full")}
+              className="text-xs"
+            >
+              Full Prospects Overview
+            </DropdownMenuItem>
+            <DropdownMenuItem
+              onClick={() => onExportSelected("audit")}
+              className="text-xs"
+            >
+              Website Audit & Tech Report
+            </DropdownMenuItem>
+            <DropdownMenuItem
+              onClick={() => onExportSelected("briefs")}
+              className="text-xs"
+            >
+              AI Opportunity Briefs & Pitches
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
 
         <Button
           variant="ghost"

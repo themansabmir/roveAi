@@ -1,7 +1,9 @@
 import { axiosInstance } from "@/shared/api/axiosInstance"
 import type {
+  AuditEstimationResponse,
   CreditBalance,
   CreditPack,
+  DiscoveryEstimationResponse,
   PaginatedLedger,
   Stage1EstimationResponse,
   Stage2EstimationResponse,
@@ -60,6 +62,35 @@ export async function estimateStage2(
 ): Promise<Stage2EstimationResponse> {
   const response = await axiosInstance.post<ApiEnvelope<Stage2EstimationResponse>>(
     `${billingPath(organizationId)}/estimate/stage2`,
+    input,
+  )
+  return response.data.data
+}
+
+export async function estimateDiscovery(
+  organizationId: string,
+  maxLeads: number,
+): Promise<DiscoveryEstimationResponse> {
+  const response = await axiosInstance.post<ApiEnvelope<DiscoveryEstimationResponse>>(
+    `${billingPath(organizationId)}/estimate/discovery`,
+    { maxLeads },
+  )
+  return response.data.data
+}
+
+export async function estimateAudit(
+  organizationId: string,
+  input: {
+    campaignId: string
+    leadIds: string[]
+    tools?: ("CRAWL" | "PERFORMANCE")[]
+    retryFailedOnly?: boolean
+    generateAiBrief?: boolean
+    topNBriefsCount?: number
+  },
+): Promise<AuditEstimationResponse> {
+  const response = await axiosInstance.post<ApiEnvelope<AuditEstimationResponse>>(
+    `${billingPath(organizationId)}/estimate/audit`,
     input,
   )
   return response.data.data

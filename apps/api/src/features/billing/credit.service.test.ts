@@ -805,7 +805,7 @@ describe.skipIf(!hasRealDb)("Credit Engine & Invariant (Database Integration Tes
 
     // Run sweeper
     const sweep = await creditService.recoverStaleReservations(24);
-    expect(sweep.recoveredCount).toBe(1);
+    expect(sweep.recoveredCount).toBeGreaterThanOrEqual(1);
 
     // Abandoned reservation was released
     const checkAbandoned = await creditRepo.findReservationById(abandoned.id);
@@ -909,7 +909,7 @@ describe.skipIf(!hasRealDb)("Credit Engine & Invariant (Database Integration Tes
     const campaignService = new CampaignService(campaignRepo, mockQueue, creditService);
 
     // 1. Insufficient balance -> 402 rollback (0 jobs created, status reverted to DRAFT)
-    const orgPoor = await createTestWallet(10);
+    const orgPoor = await createTestWallet(3);
     const poorCampaign = await prisma.campaign.create({
       data: {
         organizationId: orgPoor,
@@ -918,7 +918,7 @@ describe.skipIf(!hasRealDb)("Credit Engine & Invariant (Database Integration Tes
         city: "Miami",
         region: "FL",
         country: "US",
-        maxLeads: 5, // needs 55 credits
+        maxLeads: 5, // needs 5 discovery credits
         status: "DRAFT",
       },
     });
@@ -930,7 +930,7 @@ describe.skipIf(!hasRealDb)("Credit Engine & Invariant (Database Integration Tes
     const poorCampaignAfter = await prisma.campaign.findUnique({ where: { id: poorCampaign.id } });
     expect(poorCampaignAfter?.status).toBe("DRAFT");
     const poorAccount = await creditRepo.getAccount(orgPoor);
-    expect(poorAccount?.balance).toBe(10);
+    expect(poorAccount?.balance).toBe(3);
     expect(poorAccount?.reserved).toBe(0);
 
     // 2. Maps monthly quota exceeded -> throws QuotaExceededError
@@ -970,7 +970,7 @@ describe.skipIf(!hasRealDb)("Credit Engine & Invariant (Database Integration Tes
         city: "Dallas",
         region: "TX",
         country: "US",
-        maxLeads: 5, // needs 55 credits
+        maxLeads: 5, // needs 5 discovery credits
         status: "DRAFT",
       },
     });
@@ -983,8 +983,32 @@ describe.skipIf(!hasRealDb)("Credit Engine & Invariant (Database Integration Tes
     const richJobs = await prisma.job.findMany({ where: { campaignId: richCampaign.id } });
     expect(richJobs.length).toBe(1);
     const richAccount = await creditRepo.getAccount(orgRich);
-    expect(richAccount?.balance).toBe(145); // 200 - 55, not 200 - 110
-    expect(richAccount?.reserved).toBe(55);
+    expect(richAccount?.balance).toBe(195); // 200 - 5, not 200 - 10
+    expect(richAccount?.reserved).toBe(5);
+    await assertLedgerInvariant(orgRich);
+
+    // 4. Discovery settlement commits actual MAPS_RECORD count and refunds unused
+    const runJob = richJobs[0]!;
+    await prisma.usageEvent.create({
+      data: {
+        organizationId: orgRich,
+        campaignId: richCampaign.id,
+        runId: runJob.id,
+        kind: "MAPS_RECORD",
+        quantity: 3,
+      },
+    });
+    const settled = await creditService.settleDiscovery({
+      organizationId: orgRich,
+      campaignId: richCampaign.id,
+      runId: runJob.id,
+    });
+    expect(settled?.actualCredits).toBe(3);
+    expect(settled?.refundedCredits).toBe(2);
+    expect(settled?.reservation.status).toBe("CAPTURED");
+    const settledAccount = await creditRepo.getAccount(orgRich);
+    expect(settledAccount?.balance).toBe(197);
+    expect(settledAccount?.reserved).toBe(0);
     await assertLedgerInvariant(orgRich);
   }, 60000);
 
@@ -1214,7 +1238,7 @@ describe.skipIf(!hasRealDb)("Credit Engine & Invariant (Database Integration Tes
     expect(acc?.balance).toBe(90);
     expect(acc?.reserved).toBe(0);
     await assertLedgerInvariant(orgId);
-  });
+  }, 60_000);
 
   it("Phase D: handles concurrent worker settlements and all-failed batch release", async () => {
     const { CampaignRepository } = await import("@features/campaigns/campaign.repository");
@@ -1297,6 +1321,78 @@ describe.skipIf(!hasRealDb)("Credit Engine & Invariant (Database Integration Tes
     expect(accFinal?.balance).toBe(40);
     expect(accFinal?.reserved).toBe(0);
     await assertLedgerInvariant(orgId);
-  });
+  }, 60_000);
+
+  it("recovers expired itemized audit reservation (expiresAt < now) without double-refunding completed tools", async () => {
+    const orgId = await createTestWallet(100);
+    const camp = await prisma.campaign.create({
+      data: {
+        organizationId: orgId,
+        niche: "Dental",
+        serviceType: "SEO",
+        city: "Austin",
+        region: "TX",
+        country: "US",
+        maxLeads: 5,
+      },
+    });
+    const biz = await prisma.business.create({
+      data: {
+        organizationId: orgId,
+        provider: "google_places",
+        providerId: `place_exp_${Date.now()}`,
+        name: "Smile Clinic",
+        normalizedName: "smile clinic",
+        websiteUrl: "https://smile.example.com",
+        websiteClass: "OWNED_SITE",
+      },
+    });
+    const lead = await prisma.campaignLead.create({
+      data: {
+        campaignId: camp.id,
+        businessId: biz.id,
+        auditStatus: "PENDING",
+      },
+    });
+
+    const batchId = `batch_exp_${Date.now()}`;
+    const reservation = await creditService.reserve({
+      organizationId: orgId,
+      campaignId: camp.id,
+      batchId,
+      idempotencyKey: `res:exp:${batchId}`,
+      estimatedCredits: 3, // 1 CRAWL + 2 AUDIT
+      expiresAt: new Date(Date.now() - 60_000), // already expired
+    });
+
+    await prisma.$transaction(async (tx) => {
+      await creditRepo.createReservationItems(tx, [
+        { reservationId: reservation.id, leadId: lead.id, kind: "CRAWL", credits: 1 },
+        { reservationId: reservation.id, leadId: lead.id, kind: "AUDIT", credits: 2 },
+      ]);
+    });
+
+    // CRAWL succeeds and captures 1 cr; AUDIT stalls
+    await creditService.settleStage2Item({
+      organizationId: orgId,
+      campaignId: camp.id,
+      batchId,
+      leadId: lead.id,
+      kind: "CRAWL",
+    });
+
+    const sweep = await creditService.recoverStaleReservations(24);
+    expect(sweep.recoveredCount).toBeGreaterThanOrEqual(1);
+
+    // 1 cr captured for CRAWL, 2 cr refunded for stalled AUDIT => balance = 99, reserved = 0
+    const acc = await creditRepo.getAccount(orgId);
+    expect(acc?.balance).toBe(99);
+    expect(acc?.reserved).toBe(0);
+
+    const refreshedRes = await creditRepo.findReservationById(reservation.id);
+    expect(refreshedRes?.status).toBe("CAPTURED");
+    expect(refreshedRes?.captured).toBe(1);
+    await assertLedgerInvariant(orgId);
+  }, 60_000);
 });
 

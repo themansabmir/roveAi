@@ -3,7 +3,7 @@ import { Link, useNavigate } from "react-router-dom"
 import { useForm } from "react-hook-form"
 import { zodResolver } from "@hookform/resolvers/zod"
 import { z } from "zod"
-import { estimateStage1Cost } from "@rove/billing-shared"
+import { estimateDiscoveryCost } from "@rove/billing-shared"
 import { Button } from "@rove/ui/components/button"
 import { Input } from "@rove/ui/components/input"
 import { Label } from "@rove/ui/components/label"
@@ -74,7 +74,7 @@ export function NewRunWizard({
 
   const maxLeads = form.watch("maxLeads") || 0
   const safeLeads = Math.max(0, Math.min(100, Number.isFinite(maxLeads) ? maxLeads : 0))
-  const estimate = estimateStage1Cost({ maxLeads: safeLeads })
+  const estimate = estimateDiscoveryCost({ maxLeads: safeLeads })
   const availableCredits = balanceQuery.data?.balance
   const creditShortfall =
     availableCredits != null ? Math.max(0, estimate.totalCredits - availableCredits) : 0
@@ -183,12 +183,12 @@ export function NewRunWizard({
 
           <div className="rounded-lg border bg-muted/40 p-3">
             <div className="flex items-center justify-between">
-              <p className="text-sm font-medium">Stage 1 Run Estimate</p>
-              <Badge variant="outline">Discovery &amp; Audit</Badge>
+              <p className="text-sm font-medium">Discovery Run Estimate</p>
+              <Badge variant="outline">Discovery only</Badge>
             </div>
             <div className="mt-3 grid grid-cols-3 gap-2 text-center">
               <Estimate value={`${estimate.breakdown.mapsRecords}`} label="businesses max" />
-              <Estimate value={`≤${estimate.breakdown.websitePages}`} label="pages crawled" />
+              <Estimate value={`${estimate.breakdown.creditsPerLead} cr`} label="per lead" />
               <Estimate value={`${estimate.totalCredits} cr`} label="max reserve" />
             </div>
             {availableCredits != null ? (
@@ -210,7 +210,7 @@ export function NewRunWizard({
               </div>
             ) : null}
             <p className="mt-2 text-xs text-muted-foreground leading-relaxed">
-              Stage 1 reserves up to {estimate.totalCredits.toLocaleString()} credits on launch and refunds unused credits upon completion. Stage 2 AI briefs are generated separately on demand (5 credits/brief).
+              Discovery reserves up to {estimate.totalCredits.toLocaleString()} credits (1 cr/lead) and refunds unused credits immediately. Technical audits (1 cr Crawl, 2 cr PSI) and AI briefs (5 cr) are billed separately when run on shortlisted leads.
             </p>
           </div>
 

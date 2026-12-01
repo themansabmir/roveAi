@@ -438,7 +438,7 @@ export class CampaignRepository {
     return saved > 0;
   }
 
-  async saveLeadsBatch(inputs: SaveLeadInput[]): Promise<number> {
+  async saveLeadsBatch(inputs: SaveLeadInput[], runId?: string): Promise<number> {
     const first = inputs[0];
     if (!first) return 0;
 
@@ -680,6 +680,7 @@ export class CampaignRepository {
         data: {
           organizationId,
           campaignId,
+          runId: runId ?? null,
           kind: "MAPS_RECORD",
           quantity: newLeadsData.length,
         },

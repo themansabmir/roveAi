@@ -1,5 +1,6 @@
 import { useState } from "react"
 import { Play, Sparkles, Globe, Gauge, Info, Coins, AlertCircle, PlusCircle } from "lucide-react"
+import { CREDIT_RATES, estimateAuditCost } from "@rove/billing-shared"
 import {
   Dialog,
   DialogContent,
@@ -50,8 +51,23 @@ export function AuditConfigModal({
 
   const availableBalance = balanceQuery.data?.available ?? 0
 
-  // Senior Architecture: 1 Research Unit = 1 complete research report per prospect
-  const totalCost = selectedLeadCount * 1
+  const selectedTools: ("CRAWL" | "PERFORMANCE")[] = []
+  if (crawlEnabled) selectedTools.push("CRAWL")
+  if (psiEnabled) selectedTools.push("PERFORMANCE")
+
+  const aiBriefCount =
+    briefOption === "all"
+      ? selectedLeadCount
+      : briefOption === "top_n"
+        ? Math.min(topNCount, selectedLeadCount)
+        : 0
+
+  const estimate = estimateAuditCost({
+    leadCount: selectedLeadCount,
+    tools: selectedTools,
+    aiBriefCount,
+  })
+  const totalCost = estimate.totalCredits
   const isInsufficient = totalCost > availableBalance
 
   const handleRun = () => {
@@ -101,7 +117,7 @@ export function AuditConfigModal({
                     <Globe className="size-4 text-sky-500" />
                     Website Deep Crawl & Tech Stack
                   </span>
-                  <span className="text-xs text-muted-foreground font-normal">Included in report</span>
+                  <span className="text-xs text-muted-foreground font-normal">{CREDIT_RATES.CRAWL} cr / lead</span>
                 </div>
                 <p className="text-xs text-muted-foreground">
                   Indexes metadata, contact info, social links, schema, and detects CMS/tech stack.
@@ -122,7 +138,7 @@ export function AuditConfigModal({
                     <Gauge className="size-4 text-emerald-500" />
                     Google PageSpeed & Core Web Vitals
                   </span>
-                  <span className="text-xs text-muted-foreground font-normal">Included in report</span>
+                  <span className="text-xs text-muted-foreground font-normal">{CREDIT_RATES.LIGHTHOUSE_RUN} cr / lead</span>
                 </div>
                 <p className="text-xs text-muted-foreground">
                   Captures mobile & desktop performance scores, LCP, CLS, FID, and SEO audit bottlenecks.
@@ -206,19 +222,39 @@ export function AuditConfigModal({
 
           {/* Research Unit Spend Estimate & Real Balance */}
           <div className="rounded-lg border bg-card p-3 space-y-2">
-            <div className="flex items-center justify-between text-xs">
-              <span className="text-muted-foreground flex items-center gap-1.5">
-                <Coins className="size-3.5 text-amber-500" />
-                Report Allocation (1 RU × {selectedLeadCount} prospect{selectedLeadCount === 1 ? "" : "s"}):
-              </span>
-              <span className="font-medium text-foreground">{totalCost} RU</span>
-            </div>
+            {crawlEnabled && (
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-muted-foreground flex items-center gap-1.5">
+                  <Coins className="size-3.5 text-amber-500" />
+                  Website Crawl ({CREDIT_RATES.CRAWL} cr × {selectedLeadCount}):
+                </span>
+                <span className="font-medium text-foreground">{estimate.breakdown.crawlCredits} cr</span>
+              </div>
+            )}
+            {psiEnabled && (
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-muted-foreground flex items-center gap-1.5">
+                  <Coins className="size-3.5 text-amber-500" />
+                  PageSpeed Insights ({CREDIT_RATES.LIGHTHOUSE_RUN} cr × {selectedLeadCount}):
+                </span>
+                <span className="font-medium text-foreground">{estimate.breakdown.psiCredits} cr</span>
+              </div>
+            )}
+            {aiBriefCount > 0 && (
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-muted-foreground flex items-center gap-1.5">
+                  <Sparkles className="size-3.5 text-primary" />
+                  AI Briefs ({CREDIT_RATES.BRIEF} cr × {aiBriefCount}):
+                </span>
+                <span className="font-medium text-foreground">{estimate.breakdown.aiBriefCredits} cr</span>
+              </div>
+            )}
             <div className="flex items-center justify-between pt-1.5 border-t text-sm font-semibold">
               <span className="flex items-center gap-1.5">
                 <Info className="size-4 text-muted-foreground" />
                 Total Reserved:
               </span>
-              <span className="text-primary font-bold">{totalCost} Research Unit{totalCost === 1 ? "" : "s"}</span>
+              <span className="text-primary font-bold">{totalCost} Credit{totalCost === 1 ? "" : "s"}</span>
             </div>
 
             {/* Current Balance Bar */}

@@ -5,7 +5,7 @@ import {
   PaymentRequiredError,
 } from "@core/errors";
 import { logger } from "@core/logger";
-import { Prisma } from "@prisma/client";
+import { JobKind, Prisma } from "@prisma/client";
 import { CreditRepository } from "./credit.repository";
 import {
   BalanceView,
@@ -14,6 +14,7 @@ import {
   CreditPackView,
   CreditReservationView,
   CommitCreditInput,
+  DiscoverySettlementResult,
   GrantCreditInput,
   PaginatedLedgerView,
   ReleaseCreditInput,
@@ -25,8 +26,13 @@ import {
   Stage2SettlementResult,
   Stage1EstimationView,
   Stage2EstimationView,
+  DiscoveryEstimationView,
+  AuditEstimationView,
+  AuditToolKind,
   estimateStage1Cost,
   estimateStage2Cost,
+  estimateDiscoveryCost,
+  estimateAuditCost,
   computePreflightStatus,
   validateNonNegativeInteger,
   validatePositiveInteger,
@@ -158,6 +164,118 @@ export class CreditService {
     ]);
 
     const estimation = estimateStage2Cost({ eligibleLeadCount });
+    const preflight = computePreflightStatus({
+      estimatedCredits: estimation.totalCredits,
+      availableCredits: account.balance,
+      uncoveredCredits,
+    });
+
+    return { estimation, preflight };
+  }
+
+  /**
+   * Level 1 Pre-flight: Estimates Discovery-only credit cost (1 credit/lead)
+   * and checks wallet sufficiency + monthly Maps quota.
+   */
+  async estimateDiscovery(
+    organizationId: string,
+    input: { maxLeads: number }
+  ): Promise<DiscoveryEstimationView> {
+    validatePositiveInteger(input.maxLeads, "maxLeads");
+
+    const account = await this.repository.getAccount(organizationId);
+    if (!account) {
+      throw new InternalServerError(
+        `Credit account not found for organization ${organizationId}. This indicates a workspace initialization error.`
+      );
+    }
+
+    const [uncoveredCredits, quota] = await Promise.all([
+      this.repository.sumUncoveredReconciliation(
+        this.repository.prisma,
+        organizationId
+      ),
+      this.repository.getMonthlyMapsQuota(organizationId),
+    ]);
+
+    const estimation = estimateDiscoveryCost({ maxLeads: input.maxLeads });
+    const preflight = computePreflightStatus({
+      estimatedCredits: estimation.totalCredits,
+      availableCredits: account.balance,
+      uncoveredCredits,
+    });
+
+    const quotaRemaining = Math.max(0, quota.limit - quota.used);
+    const quotaSufficient = quota.used + input.maxLeads <= quota.limit;
+
+    return {
+      estimation,
+      preflight,
+      quota: {
+        limit: quota.limit,
+        used: quota.used,
+        remaining: quotaRemaining,
+        requested: input.maxLeads,
+        sufficient: quotaSufficient,
+      },
+    };
+  }
+
+  /**
+   * Level 2 Pre-flight: Estimates selective Technical Audit credit cost
+   * (Crawl = 1 cr/lead, PSI = 2 cr/lead, optional Brief = 5 cr/lead)
+   * and checks wallet sufficiency.
+   */
+  async estimateAudit(
+    organizationId: string,
+    input: {
+      campaignId: string;
+      leadIds: string[];
+      tools?: AuditToolKind[];
+      retryFailedOnly?: boolean;
+      generateAiBrief?: boolean;
+      topNBriefsCount?: number;
+    }
+  ): Promise<AuditEstimationView> {
+    const account = await this.repository.getAccount(organizationId);
+    if (!account) {
+      throw new InternalServerError(
+        `Credit account not found for organization ${organizationId}. This indicates a workspace initialization error.`
+      );
+    }
+
+    const tools = input.tools ?? ["CRAWL", "PERFORMANCE"];
+    const retryFailedOnly = input.retryFailedOnly ?? false;
+
+    const [{ eligibleLeadCount, crawlCount, psiCount }, uncoveredCredits] =
+      await Promise.all([
+        this.repository.countAuditableLeadsAndTools(
+          organizationId,
+          input.campaignId,
+          input.leadIds,
+          tools,
+          retryFailedOnly
+        ),
+        this.repository.sumUncoveredReconciliation(
+          this.repository.prisma,
+          organizationId
+        ),
+      ]);
+
+    const aiBriefCount = input.generateAiBrief
+      ? input.topNBriefsCount !== undefined
+        ? Math.min(input.topNBriefsCount, eligibleLeadCount)
+        : eligibleLeadCount
+      : 0;
+
+    const estimation = estimateAuditCost({
+      leadCount: eligibleLeadCount,
+      tools,
+      crawlCount,
+      psiCount,
+      aiBriefCount,
+    });
+
     const preflight = computePreflightStatus({
       estimatedCredits: estimation.totalCredits,
       availableCredits: account.balance,
@@ -555,14 +673,12 @@ export class CreditService {
       runId: string;
     }
   ): Promise<CreditReservationView | null> {
-    const reservation = await tx.creditReservation.findFirst({
-      where: {
-        organizationId: params.organizationId,
-        campaignId: params.campaignId,
-        runId: params.runId,
-        status: "OPEN",
-      },
-    });
+    const reservation = await this.repository.findActiveReservationForRun(
+      params.organizationId,
+      params.campaignId,
+      params.runId,
+      tx
+    );
 
     if (!reservation) {
       return null;
@@ -683,6 +799,62 @@ export class CreditService {
   }
 
   /**
+   * Level 1 Discovery Settlement:
+   * Commits actual MAPS_RECORD usage for the discovery runId (1 credit/lead)
+   * and immediately refunds any unused reserved credits. If 0 leads were saved,
+   * releases the entire reservation cleanly.
+   */
+  async settleDiscovery(params: {
+    organizationId: string;
+    campaignId: string;
+    runId: string;
+  }): Promise<DiscoverySettlementResult | null> {
+    const reservation = await this.repository.findActiveReservationForRun(
+      params.organizationId,
+      params.campaignId,
+      params.runId
+    );
+    if (!reservation) {
+      return null;
+    }
+
+    const usage = await this.repository.getUsageCountsForRun(
+      this.repository.prisma,
+      params.organizationId,
+      params.runId
+    );
+    const actualCredits = usage.mapsCount * CREDIT_RATES.MAPS_RECORD;
+
+    if (actualCredits === 0) {
+      const released = await this.release({
+        organizationId: params.organizationId,
+        reservationId: reservation.id,
+        reason: `Discovery run ${params.runId} saved 0 leads; releasing ${reservation.estimated} reserved credits`,
+      });
+      return {
+        reservation: released,
+        actualCredits: 0,
+        mapsCount: 0,
+        refundedCredits: reservation.estimated,
+      };
+    }
+
+    const committed = await this.commit({
+      organizationId: params.organizationId,
+      reservationId: reservation.id,
+      actualCredits,
+      reason: `Discovery settlement for campaign ${params.campaignId} run ${params.runId} (${usage.mapsCount} leads)`,
+    });
+
+    return {
+      reservation: committed,
+      actualCredits,
+      mapsCount: usage.mapsCount,
+      refundedCredits: Math.max(0, reservation.estimated - actualCredits),
+    };
+  }
+
+  /**
    * Settles Stage 2 reservation based on successful brief count for the exact batchId.
    */
   async settleStage2(params: {
@@ -766,6 +938,7 @@ export class CreditService {
       batchId: string;
       leadId: string;
       jobId?: string;
+      kind?: JobKind;
       reason: string;
     }
   ): Promise<Stage2ItemSettlementResult | null> {
@@ -774,19 +947,22 @@ export class CreditService {
         const account = await this.repository.getAccountForUpdate(tx, params.organizationId);
         if (!account) throw new NotFoundError("Credit account not found.");
 
-        const reservation = await tx.creditReservation.findFirst({
-          where: {
-            organizationId: params.organizationId,
-            campaignId: params.campaignId,
-            batchId: params.batchId,
-          },
-          orderBy: { createdAt: "desc" },
-        });
+        const reservation = await this.repository.findLatestReservationForBatch(
+          params.organizationId,
+          params.campaignId,
+          params.batchId,
+          tx
+        );
         if (!reservation) {
           return null;
         }
 
-        const item = await this.repository.findReservationItem(tx, reservation.id, params.leadId);
+        const item = await this.repository.findReservationItem(
+          tx,
+          reservation.id,
+          params.leadId,
+          params.kind ?? "INTERPRET"
+        );
         if (!item) {
           return null;
         }
@@ -912,12 +1088,17 @@ export class CreditService {
         }
       }
 
-      // Check batch jobs if batchId is present
+      // Check batch jobs if batchId is present (only skip if jobs are genuinely active/recent)
       if (res.batchId) {
         const activeBatchJobs = await this.repository.prisma.job.findMany({
           where: {
             batchId: res.batchId,
-            status: { in: ["PENDING", "PROCESSING"] },
+            OR: [
+              { status: "PROCESSING", updatedAt: { gte: new Date(Date.now() - 10 * 60 * 1000) } },
+              { status: "PENDING", dispatchLockedAt: { gte: activeLeaseCutoff } },
+              { status: "PENDING", nextDispatchAt: { gt: now } },
+              { status: "PENDING", dispatchedAt: null },
+            ],
           },
         });
 
@@ -945,14 +1126,22 @@ export class CreditService {
               batchId: res.batchId,
               leadId: pending.leadId,
               jobId: pending.jobId ?? undefined,
-              reason: `Stale reservation item recovered (> ${olderThanHours}h abandoned)`,
+              kind: pending.kind,
+              reason: `Stale reservation item recovered (> ${olderThanHours}h / expired)`,
             });
           }
+        } else if (res.runId && res.campaignId) {
+          // Settle any saved Discovery MAPS_RECORD usage and refund the unused remainder
+          await this.settleDiscovery({
+            organizationId: res.organizationId,
+            campaignId: res.campaignId,
+            runId: res.runId,
+          });
         } else {
           await this.release({
             organizationId: res.organizationId,
             reservationId: res.id,
-            reason: `Stale reservation recovered (> ${olderThanHours}h abandoned)`,
+            reason: `Stale reservation recovered (> ${olderThanHours}h / expired)`,
           });
         }
         recoveredCount++;

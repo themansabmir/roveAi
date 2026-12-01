@@ -148,6 +148,7 @@ export async function bulkUpdateLeads(
 export interface SelectiveAuditPayload {
   leadIds: string[]
   tools?: ("CRAWL" | "PERFORMANCE")[]
+  retryFailedOnly?: boolean
   generateAiBrief?: boolean
   aiBriefLeadIds?: string[]
   topNBriefsCount?: number
@@ -243,8 +244,39 @@ export async function getLeadActivity(
   return response.data
 }
 
-export async function downloadCampaignCsv(organizationId: string, campaignId: string, leadIds?: string[]): Promise<void> {
-  const query = leadIds?.length ? `?leadIds=${encodeURIComponent(leadIds.join(","))}` : ""
+export async function generateLeadBrief(
+  organizationId: string,
+  campaignId: string,
+  leadId: string,
+): Promise<{ dispatched: number; skipped: number; total: number }> {
+  const response = await axiosInstance.post<{ dispatched: number; skipped: number; total: number }>(
+    `${campaignsPath(organizationId)}/${campaignId}/leads/${leadId}/brief`,
+  )
+  return response.data
+}
+
+export async function generateBulkBriefs(
+  organizationId: string,
+  campaignId: string,
+  leadIds: string[],
+): Promise<{ dispatched: number; skipped: number; total: number }> {
+  const response = await axiosInstance.post<{ dispatched: number; skipped: number; total: number }>(
+    `${campaignsPath(organizationId)}/${campaignId}/leads/brief`,
+    { leadIds },
+  )
+  return response.data
+}
+
+export async function downloadCampaignCsv(
+  organizationId: string,
+  campaignId: string,
+  leadIds?: string[],
+  reportType?: "audit" | "briefs" | "full",
+): Promise<void> {
+  const params = new URLSearchParams()
+  if (leadIds?.length) params.set("leadIds", leadIds.join(","))
+  if (reportType) params.set("reportType", reportType)
+  const query = params.toString() ? `?${params.toString()}` : ""
   const response = await axiosInstance.get(`${campaignsPath(organizationId)}/${campaignId}/export${query}`, {
     responseType: "blob",
   })

@@ -1,6 +1,5 @@
-import { useState } from "react"
+import { useState, useEffect } from "react"
 import { useParams } from "react-router-dom"
-import { toast } from "sonner"
 import {
   Check,
   Copy,
@@ -8,6 +7,8 @@ import {
   Gauge,
   Sparkles,
   Play,
+  RotateCcw,
+  Loader2,
   AlertTriangle,
   Layers,
   Globe,
@@ -19,7 +20,7 @@ import {
 } from "lucide-react"
 import { useAuth } from "@/features/auth/application/useAuth"
 import {
-  useGenerateBriefs,
+  useGenerateLeadBrief,
   useSelectiveAudit,
   useUpdateLead,
 } from "@/features/campaigns/application/useCampaigns"
@@ -62,12 +63,13 @@ export function LeadBriefDrawer({
   const organizationId = me?.organization?.id ?? ""
   const updateMutation = useUpdateLead(organizationId, campaignId ?? "")
   const auditMutation = useSelectiveAudit(organizationId, campaignId ?? "")
-  const briefMutation = useGenerateBriefs(organizationId, campaignId ?? "")
+  const generateBriefMutation = useGenerateLeadBrief(organizationId, campaignId ?? "")
 
   const [copiedEmail, setCopiedEmail] = useState(false)
   const [copiedScript, setCopiedScript] = useState(false)
-  const [notesText, setNotesText] = useState("")
-  const [notesSaved, setNotesSaved] = useState(false)
+  const [notesDraft, setNotesDraft] = useState<{ leadId: string; text: string } | null>(null)
+  const [notesSavedLeadId, setNotesSavedLeadId] = useState<string | null>(null)
+  const [preflightOpen, setPreflightOpen] = useState(false)
   const [activities, setActivities] = useState<LeadActivityLogItem[]>([])
   const [loadingActivity, setLoadingActivity] = useState(false)
 
@@ -89,7 +91,21 @@ export function LeadBriefDrawer({
   }, [open, lead?.id, organizationId, campaignId])
 
   const score = lead ? (lead.opportunityScore ?? heuristicScore(lead)) : null
+  const seoAudit = lead?.audits?.find((a) => a.module === "TECHNICAL_SEO")
+  const expAudit = lead?.audits?.find((a) => a.module === "WEBSITE_EXPERIENCE")
   const perfAudit = lead?.audits?.find((a) => a.module === "PERFORMANCE")
+  const crawlFailed = !seoAudit || !expAudit || seoAudit.status !== "COMPLETED" || expAudit.status !== "COMPLETED"
+  const psiFailed = !perfAudit || perfAudit.status !== "COMPLETED"
+  const isAuditFailedOrPartial = Boolean(
+    lead && ["FAILED", "PARTIALLY_COMPLETED", "UNREACHABLE", "BLOCKED"].includes(lead.auditStatus)
+  )
+  const isAuditInProgress = Boolean(
+    lead && ["PENDING", "QUEUED", "RUNNING"].includes(lead.auditStatus)
+  )
+  const isBriefInProgress = Boolean(
+    lead && ["PENDING", "QUEUED"].includes(lead.aiStatus ?? "")
+  )
+  const isBusy = auditMutation.isPending || generateBriefMutation.isPending || isAuditInProgress || isBriefInProgress
   const perfMetrics = (perfAudit?.metrics as Record<string, unknown>) ?? null
   const lcpMs = typeof perfMetrics?.lcp_ms === "number" ? perfMetrics.lcp_ms : null
   const lcpSec = lcpMs ? (lcpMs / 1000).toFixed(1) : null
@@ -348,7 +364,7 @@ export function LeadBriefDrawer({
                       <div className="flex flex-wrap gap-2">
                         <Button
                           size="sm"
-                          disabled={auditMutation.isPending}
+                          disabled={isBusy}
                           onClick={() =>
                             auditMutation.mutate({
                               leadIds: [lead.id],
@@ -359,12 +375,12 @@ export function LeadBriefDrawer({
                           className="gap-1.5 font-semibold"
                         >
                           <Play className="size-3.5 fill-current" />
-                          {auditMutation.isPending ? "Starting Audit..." : "Run Technical Audit (3 RU)"}
+                          {auditMutation.isPending ? "Starting Audit..." : "Run Technical Audit (3 cr)"}
                         </Button>
                         <Button
                           size="sm"
                           variant="secondary"
-                          disabled={auditMutation.isPending}
+                          disabled={isBusy}
                           onClick={() =>
                             auditMutation.mutate({
                               leadIds: [lead.id],
@@ -375,7 +391,7 @@ export function LeadBriefDrawer({
                           className="gap-1.5 font-semibold"
                         >
                           <Sparkles className="size-3.5" />
-                          Audit + Generate Brief (8 RU)
+                          Audit + Generate Brief (8 cr)
                         </Button>
                       </div>
                     </CardContent>
@@ -394,52 +410,129 @@ export function LeadBriefDrawer({
                     <CardContent className="space-y-3">
                       <Button
                         size="sm"
-                        disabled={briefMutation.isPending}
-                        onClick={() =>
-                          briefMutation.mutate(
-                            { leadIds: [lead.id] },
-                            {
-                              onSuccess: (result) => {
-                                if (result.queuedCount === 0) {
-                                  toast.warning(result.message || "0 briefs queued: Prospect is not eligible.")
-                                } else {
-                                  toast.success("Queued AI sales brief synthesis.")
-                                }
-                              },
-                              onError: (err) => {
-                                toast.error(err instanceof Error ? err.message : "Failed to queue brief")
-                              },
-                            }
-                          )
-                        }
+                        disabled={isBusy}
+                        onClick={() => setPreflightOpen(true)}
                         className="gap-1.5 font-semibold"
                       >
                         <Sparkles className="size-3.5" />
-                        {briefMutation.isPending ? "Queuing Brief..." : "Generate AI Sales Brief (5 RU)"}
+                        {generateBriefMutation.isPending ? "Queuing Brief..." : "Generate AI Sales Brief (5 credits)"}
                       </Button>
+                    </CardContent>
+                  </Card>
+                ) : isAuditFailedOrPartial ? (
+                  <Card>
+                    <CardHeader>
+                      <div className="flex items-center justify-between">
+                        <CardTitle className="text-sm">
+                          {lead.auditStatus === "PARTIALLY_COMPLETED"
+                            ? "Technical Audit Partially Completed"
+                            : "Technical Audit Failed"}
+                        </CardTitle>
+                        <Badge variant="outline">{auditStatusLabel(lead.auditStatus)}</Badge>
+                      </div>
+                      <CardDescription className="text-xs">
+                        {lead.auditStatus === "PARTIALLY_COMPLETED"
+                          ? "One audit tool succeeded while another failed or has not been run yet. You can retry only the failed/missing tool(s)."
+                          : "One or more audit modules failed or could not reach the website. Retry only the failed tool(s) — completed tools are never re-charged."}
+                      </CardDescription>
+                    </CardHeader>
+                    <CardContent className="space-y-3">
+                      <div className="rounded-md border p-3 text-xs space-y-1.5 bg-muted/20">
+                        <div className="flex justify-between">
+                          <span className="text-muted-foreground">Website Crawl:</span>
+                          <span className="font-medium">
+                            {crawlFailed ? (seoAudit?.status ?? expAudit?.status ?? "NOT RUN / FAILED") : "COMPLETED"}
+                          </span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-muted-foreground">PageSpeed (PSI):</span>
+                          <span className="font-medium">
+                            {psiFailed ? (perfAudit?.status ?? "NOT RUN / FAILED") : "COMPLETED"}
+                          </span>
+                        </div>
+                      </div>
+                      {lead.business.websiteUrl && (
+                        <div className="flex flex-wrap gap-2">
+                          <Button
+                            size="sm"
+                            disabled={isBusy}
+                            onClick={() =>
+                              auditMutation.mutate({
+                                leadIds: [lead.id],
+                                tools: ["CRAWL", "PERFORMANCE"],
+                                retryFailedOnly: true,
+                                generateAiBrief: false,
+                              })
+                            }
+                            className="gap-1.5 font-semibold"
+                          >
+                            <RotateCcw className="size-3.5" />
+                            {auditMutation.isPending ? "Retrying..." : "Retry Failed Audits"}
+                          </Button>
+                          {crawlFailed && (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={isBusy}
+                              onClick={() =>
+                                auditMutation.mutate({
+                                  leadIds: [lead.id],
+                                  tools: ["CRAWL"],
+                                  retryFailedOnly: true,
+                                  generateAiBrief: false,
+                                })
+                              }
+                              className="gap-1.5"
+                            >
+                              <RotateCcw className="size-3.5" />
+                              Retry Crawl (1 cr)
+                            </Button>
+                          )}
+                          {psiFailed && (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={isBusy}
+                              onClick={() =>
+                                auditMutation.mutate({
+                                  leadIds: [lead.id],
+                                  tools: ["PERFORMANCE"],
+                                  retryFailedOnly: true,
+                                  generateAiBrief: false,
+                                })
+                              }
+                              className="gap-1.5"
+                            >
+                              <RotateCcw className="size-3.5" />
+                              Retry PSI (2 cr)
+                            </Button>
+                          )}
+                        </div>
+                      )}
                     </CardContent>
                   </Card>
                 ) : (
                   <Card>
                     <CardHeader>
                       <div className="flex items-center justify-between">
-                        <CardTitle className="text-sm">
-                          {lead.aiStatus === "PENDING" && lead.auditStatus === "COMPLETED"
+                        <CardTitle className="flex items-center gap-2 text-sm">
+                          <Loader2 className="size-4 animate-spin text-primary" />
+                          {isBriefInProgress && !isAuditInProgress
                             ? "AI Brief in Progress"
                             : "Auditing Website"}
                         </CardTitle>
-                        <Badge variant="outline">
-                          {lead.aiStatus === "PENDING" && lead.auditStatus === "COMPLETED"
-                            ? "Reasoning queued"
-                            : "Auditing site"}
+                        <Badge variant="outline" className="gap-1 border-primary/40 text-primary">
+                          {isBriefInProgress && !isAuditInProgress
+                            ? "Synthesizing..."
+                            : "Live tracking"}
                         </Badge>
                       </div>
                     </CardHeader>
                     <CardContent className="space-y-3">
                       <p className="text-sm text-muted-foreground">
-                        {lead.aiStatus === "PENDING" && lead.auditStatus === "COMPLETED"
-                          ? "The technical audits for this lead have completed. The Interpret Worker is synthesizing the structured sales opportunity brief."
-                          : "Audit modules (Google PageSpeed and website crawl) are running. Once finished, you will be able to generate the AI opportunity brief."}
+                        {isBriefInProgress && !isAuditInProgress
+                          ? "The technical audits have finished. The Interpret Worker is synthesizing the structured sales opportunity brief — results will appear automatically."
+                          : "Audit modules (Google PageSpeed and website crawl) are running in the background — results will appear automatically."}
                       </p>
                       <div className="rounded-md border p-3 text-xs space-y-1.5 bg-muted/20">
                         <div className="flex justify-between">
@@ -466,19 +559,40 @@ export function LeadBriefDrawer({
                         <Gauge className="size-4 text-primary" />
                         <CardTitle className="text-sm">Mobile Performance (Google PageSpeed)</CardTitle>
                       </div>
-                      {perfAudit?.score != null && (
-                        <ToneBadge
-                          tone={
-                            perfAudit.score >= 90
-                              ? "success"
-                              : perfAudit.score >= 50
-                              ? "warning"
-                              : "danger"
-                          }
-                        >
-                          {perfAudit.score}/100
-                        </ToneBadge>
-                      )}
+                      <div className="flex items-center gap-2">
+                        {perfAudit?.score != null && (
+                          <ToneBadge
+                            tone={
+                              perfAudit.score >= 90
+                                ? "success"
+                                : perfAudit.score >= 50
+                                  ? "warning"
+                                  : "danger"
+                            }
+                          >
+                            {perfAudit.score}/100
+                          </ToneBadge>
+                        )}
+                        {psiFailed && isAuditFailedOrPartial && lead.business.websiteUrl && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={isBusy}
+                            onClick={() =>
+                              auditMutation.mutate({
+                                leadIds: [lead.id],
+                                tools: ["PERFORMANCE"],
+                                retryFailedOnly: true,
+                                generateAiBrief: false,
+                              })
+                            }
+                            className="h-7 gap-1 px-2 text-xs"
+                          >
+                            <RotateCcw className="size-3" />
+                            Retry PSI (2 cr)
+                          </Button>
+                        )}
+                      </div>
                     </div>
                   </CardHeader>
                   <CardContent>
@@ -555,8 +669,8 @@ export function LeadBriefDrawer({
                               finding.severity === "HIGH"
                                 ? "text-destructive"
                                 : finding.severity === "MEDIUM"
-                                ? "text-amber-500"
-                                : "text-blue-500",
+                                  ? "text-amber-500"
+                                  : "text-blue-500",
                             ].join(" ")}
                           />
                           <div className="flex-1 space-y-0.5">

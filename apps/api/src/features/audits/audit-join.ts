@@ -1,9 +1,11 @@
 import { AuditModule, AuditStatus, Prisma, PrismaClient } from "@prisma/client";
 import { AuditJobPayload } from "@plugins/queue/queue.types";
+import { JobDispatcher } from "@features/jobs/job-dispatcher";
 import { JobPublisher } from "./audit-scheduler";
 import { campaignOutcome, leadAuditStatus, REQUIRED_MODULES } from "./join";
 import { computeLeadScoreBreakdown, persistLeadScore } from "./scoring/lead-scoring";
-import { CreditService } from "../credits/credit.service";
+import { CreditRepository } from "@features/billing/credit.repository";
+import { CreditService } from "@features/billing/credit.service";
 
 export async function publishIfReady(
   prisma: PrismaClient,
@@ -19,12 +21,40 @@ export async function publishIfReady(
   queueOrPayload: JobPublisher | AuditJobPayload,
   maybePayload?: AuditJobPayload
 ): Promise<void> {
+  const queue = maybePayload ? (queueOrPayload as JobPublisher) : undefined;
   const payload = (maybePayload ?? queueOrPayload) as AuditJobPayload;
   console.log(`[JoinBarrier.publishIfReady] 🔀 Evaluating lead completion for lead: ${payload.leadId} (jobId: ${payload.jobId})`);
-  const { interpretJobId, interpretJobIds, completedReservations, settledLeadId } = await prisma.$transaction(async (tx) => {
+  const { interpretJobId, interpretJobIds, releaseInterpretForLead } = await prisma.$transaction(async (tx) => {
     await tx.$queryRaw(
       Prisma.sql`SELECT id FROM "campaign_lead" WHERE id = ${payload.leadId} FOR UPDATE`
     );
+
+    const currentLeadMeta = await tx.campaignLead.findUnique({
+      where: { id: payload.leadId },
+      select: { auditBatchId: true, aiStatus: true },
+    });
+
+    const batch = currentLeadMeta?.auditBatchId
+      ? await tx.auditBatch.findUnique({
+          where: { id: currentLeadMeta.auditBatchId },
+        })
+      : await tx.auditBatch.findFirst({
+          where: { campaignId: payload.campaignId, status: "PROCESSING" },
+          orderBy: { createdAt: "desc" },
+        });
+
+    let requiredModules: AuditModule[] = REQUIRED_MODULES;
+    if (batch?.toolsRequested && batch.toolsRequested.length > 0) {
+      const derived: AuditModule[] = [];
+      if (batch.toolsRequested.includes("TECHNOLOGY")) {
+        derived.push("TECHNICAL_SEO", "WEBSITE_EXPERIENCE");
+      }
+      if (batch.toolsRequested.includes("PERFORMANCE")) {
+        derived.push("PERFORMANCE");
+      }
+      if (derived.length > 0) requiredModules = derived;
+    }
+
     const audits = await tx.technicalAudit.findMany({
       where: { leadId: payload.leadId, module: { in: REQUIRED_MODULES } },
       orderBy: { createdAt: "desc" },
@@ -37,10 +67,13 @@ export async function publishIfReady(
     const moduleSummary = [...latest.entries()].map(([mod, st]) => `${mod}: ${st}`).join(", ");
     console.log(`[JoinBarrier.publishIfReady] 📋 Module states for lead ${payload.leadId} -> [${moduleSummary || "none"}]`);
 
-    const status = leadAuditStatus([...latest.entries()].map(([module, moduleStatus]) => ({ module, status: moduleStatus })));
+    const status = leadAuditStatus(
+      [...latest.entries()].map(([module, moduleStatus]) => ({ module, status: moduleStatus })),
+      requiredModules
+    );
     if (!status) {
       console.log(`[JoinBarrier.publishIfReady] ⏳ Sibling audit module still running for lead ${payload.leadId}. Exiting lock.`);
-      return { interpretJobId: null, interpretJobIds: [], completedReservations: [], settledLeadId: null };
+      return { interpretJobId: null, interpretJobIds: [], releaseInterpretForLead: null as { batchId: string; reason: string } | null };
     }
 
     console.log(`[JoinBarrier.publishIfReady] 🎉 All modules reached terminal state! Updating lead ${payload.leadId} auditStatus -> "${status}"`);
@@ -80,23 +113,6 @@ export async function publishIfReady(
         console.log(`[JoinBarrier.publishIfReady] 📊 Persisted 3D lead score (priorityRank: ${scoreBreakdown.priorityRank}, gapIndex: ${scoreBreakdown.gapIndex}) for lead ${payload.leadId}`);
       }
     }
-
-    // ---------------------------------------------------------------------------
-    // Batch-Level Join Barrier: increment completedLeadCount atomically
-    // ---------------------------------------------------------------------------
-    const currentLeadForBatch = await tx.campaignLead.findUnique({
-      where: { id: payload.leadId },
-      select: { auditBatchId: true },
-    });
-
-    const batch = currentLeadForBatch?.auditBatchId
-      ? await tx.auditBatch.findUnique({
-          where: { id: currentLeadForBatch.auditBatchId },
-        })
-      : await tx.auditBatch.findFirst({
-          where: { campaignId: payload.campaignId, status: "PROCESSING" },
-          orderBy: { createdAt: "desc" },
-        });
 
     // Track whether top-N finalizer ran and produced job IDs to dispatch
     let topNInterpretJobIds: string[] = [];
@@ -145,6 +161,7 @@ export async function publishIfReady(
                     campaignId: payload.campaignId,
                     organizationId: payload.organizationId,
                     leadId: topLead.id,
+                    batchId: batch.id,
                     kind: "INTERPRET",
                     status: "PENDING",
                   },
@@ -166,68 +183,40 @@ export async function publishIfReady(
           select: { auditStatus: true },
         });
         const nextCampaign = campaignOutcome(leads.map((lead) => lead.auditStatus));
-        const completedReservations: { id: string; units: number }[] = [];
         if (nextCampaign) {
           console.log(`[JoinBarrier.publishIfReady] 🏆 All campaign leads evaluated! Campaign status -> "${nextCampaign}"`);
           await tx.campaign.updateMany({
             where: { id: payload.campaignId, status: { in: ["PROCESSING", "DISCOVERING"] } },
             data: { status: nextCampaign },
           });
-          const processingBatches = await tx.auditBatch.findMany({
+          await tx.auditBatch.updateMany({
             where: { campaignId: payload.campaignId, status: "PROCESSING" },
+            data: { status: "COMPLETED", completedAt: new Date() },
           });
-          for (const pb of processingBatches) {
-            await tx.auditBatch.update({
-              where: { id: pb.id },
-              data: {
-                status: "COMPLETED",
-                completedAt: new Date(),
-                unitsConsumed: pb.unitsEstimated,
-              },
-            });
-            if (pb.reservationId) {
-              const units = typeof pb.unitsEstimated === "number" ? pb.unitsEstimated : (pb.unitsEstimated as any).toNumber();
-              completedReservations.push({ id: pb.reservationId, units });
-            }
-          }
         }
-        return { interpretJobId: null, interpretJobIds: topNInterpretJobIds, completedReservations, settledLeadId: payload.leadId };
+        return { interpretJobId: null, interpretJobIds: topNInterpretJobIds, releaseInterpretForLead: null };
       }
       // else: fall through to per-lead logic below (topNBriefsCount is null)
     }
 
     // ---------------------------------------------------------------------------
-    // Per-lead campaign outcome check (existing logic)
+    // Per-lead campaign outcome check
     // ---------------------------------------------------------------------------
     const leads = await tx.campaignLead.findMany({
       where: { campaignId: payload.campaignId },
       select: { auditStatus: true },
     });
     const nextCampaign = campaignOutcome(leads.map((lead) => lead.auditStatus));
-    const completedReservations: { id: string; units: number }[] = [];
     if (nextCampaign) {
       console.log(`[JoinBarrier.publishIfReady] 🏆 All campaign leads evaluated! Campaign status -> "${nextCampaign}"`);
       await tx.campaign.updateMany({
         where: { id: payload.campaignId, status: { in: ["PROCESSING", "DISCOVERING"] } },
         data: { status: nextCampaign },
       });
-      const processingBatches = await tx.auditBatch.findMany({
+      await tx.auditBatch.updateMany({
         where: { campaignId: payload.campaignId, status: "PROCESSING" },
+        data: { status: "COMPLETED", completedAt: new Date() },
       });
-      for (const pb of processingBatches) {
-        await tx.auditBatch.update({
-          where: { id: pb.id },
-          data: {
-            status: "COMPLETED",
-            completedAt: new Date(),
-            unitsConsumed: pb.unitsEstimated,
-          },
-        });
-        if (pb.reservationId) {
-          const units = typeof pb.unitsEstimated === "number" ? pb.unitsEstimated : (pb.unitsEstimated as any).toNumber();
-          completedReservations.push({ id: pb.reservationId, units });
-        }
-      }
     }
 
     const currentLead = await tx.campaignLead.findUnique({
@@ -238,7 +227,20 @@ export async function publishIfReady(
     // Only dispatch INTERPRET if AI Brief generation was explicitly requested (aiStatus === "QUEUED" or "PENDING")
     if (currentLead?.aiStatus !== "QUEUED" && currentLead?.aiStatus !== "PENDING") {
       console.log(`[JoinBarrier.publishIfReady] ℹ️ AI Brief not requested for lead ${payload.leadId} (aiStatus: ${currentLead?.aiStatus}). Settling lead report.`);
-      return { interpretJobId: null, interpretJobIds: [], completedReservations, settledLeadId: payload.leadId };
+      return { interpretJobId: null, interpretJobIds: [], releaseInterpretForLead: null };
+    }
+
+    // If all audit modules failed (not COMPLETED or PARTIALLY_COMPLETED), skip INTERPRET and release its reserved credits
+    if (status !== "COMPLETED" && status !== "PARTIALLY_COMPLETED") {
+      await tx.campaignLead.update({
+        where: { id: payload.leadId },
+        data: { aiStatus: "SKIPPED_GATE" },
+      });
+      return {
+        interpretJobId: null,
+        interpretJobIds: [],
+        releaseInterpretForLead: batch ? { batchId: batch.id, reason: `Audit ended with ${status}` } : null,
+      };
     }
 
     let interpret = await tx.job.findFirst({
@@ -251,6 +253,7 @@ export async function publishIfReady(
           campaignId: payload.campaignId,
           organizationId: payload.organizationId,
           leadId: payload.leadId,
+          batchId: batch?.id ?? null,
           kind: "INTERPRET",
           status: "PENDING",
         },
@@ -259,36 +262,43 @@ export async function publishIfReady(
     }
     if (interpret.dispatchedAt) {
       console.log(`[JoinBarrier.publishIfReady] ℹ️ INTERPRET job already dispatched (${interpret.queueJobId})`);
-      return { interpretJobId: null, interpretJobIds: [], completedReservations, settledLeadId: null };
+      return { interpretJobId: null, interpretJobIds: [], releaseInterpretForLead: null };
     }
 
-    return { interpretJobId: interpret.id, interpretJobIds: [], completedReservations, settledLeadId: null };
+    return { interpretJobId: interpret.id, interpretJobIds: [], releaseInterpretForLead: null };
   });
 
-  const creditService = new CreditService(prisma);
-  if (settledLeadId) {
-    await creditService.settleLeadReport(settledLeadId, { reason: "Complete audit report generated" }).catch(() => {});
-  }
-
-  // Finalize any completed credit reservations
-  if (completedReservations.length > 0) {
-    for (const res of completedReservations) {
-      await creditService.commitReservation(res.id, res.units).catch(() => {});
-    }
+  // Release reserved AI Brief item if all audit modules failed
+  if (releaseInterpretForLead) {
+    const creditService = new CreditService(new CreditRepository(prisma));
+    await creditService
+      .releaseStage2Item({
+        organizationId: payload.organizationId,
+        campaignId: payload.campaignId,
+        batchId: releaseInterpretForLead.batchId,
+        leadId: payload.leadId,
+        kind: "INTERPRET",
+        reason: releaseInterpretForLead.reason,
+      })
+      .catch(() => {});
   }
 
   // Dispatch top-N INTERPRET jobs (finalizer path)
   if (interpretJobIds.length > 0) {
-    const dispatcher = new JobDispatcher(prisma, queue);
-    for (const jobId of interpretJobIds) {
-      console.log(`[JoinBarrier.publishIfReady] 📤 Dispatching top-N interpret job ${jobId}`);
-      await dispatcher.dispatchJob(jobId);
+    if (queue) {
+      const dispatcher = new JobDispatcher(prisma, queue);
+      for (const jobId of interpretJobIds) {
+        console.log(`[JoinBarrier.publishIfReady] 📤 Dispatching top-N interpret job ${jobId}`);
+        await dispatcher.dispatchJob(jobId);
+      }
     }
     return;
   }
 
   if (!interpretJobId) return;
   console.log(`[JoinBarrier.publishIfReady] 📤 Dispatching downstream interpret job ${interpretJobId}`);
-  const dispatcher = new JobDispatcher(prisma, queue);
-  await dispatcher.dispatchJob(interpretJobId);
+  if (queue) {
+    const dispatcher = new JobDispatcher(prisma, queue);
+    await dispatcher.dispatchJob(interpretJobId);
+  }
 }

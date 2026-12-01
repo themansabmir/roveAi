@@ -6,6 +6,7 @@ import { validate } from "../../middleware/validate";
 import { IQueueService } from "@plugins/queue/queue.types";
 import { loadConfig } from "../../core/config";
 import { AuditScheduler } from "../audits/audit-scheduler";
+import { JobDispatcher } from "@features/jobs/job-dispatcher";
 import { CampaignController } from "./campaign.controller";
 import { CampaignRepository } from "./campaign.repository";
 import { createCampaignSchema } from "./campaign.schemas";
@@ -28,7 +29,8 @@ export function campaignsRouter(deps: {
     deps.crawlMaxPages ?? loadConfig().CRAWL_MAX_PAGES
   );
   const leadService = new LeadService(repo, auditScheduler);
-  const leadController = new LeadController(leadService);
+  const dispatcher = new JobDispatcher(deps.prisma, deps.queue);
+  const leadController = new LeadController(leadService, dispatcher);
 
   const router = Router({ mergeParams: true });
   router.use(requireAuth(), requireOrgAccess());
@@ -52,7 +54,7 @@ export function campaignsRouter(deps: {
   router.post("/:campaignId/leads/bulk", leadController.bulkLeads);
   router.post("/:campaignId/leads/audit", mutationLimiter, leadController.auditLeads);
   router.post("/:campaignId/leads/audit-batch", mutationLimiter, leadController.auditLeads);
-  router.post("/:campaignId/leads/generate-briefs", mutationLimiter, leadController.generateBriefs);
+  router.post("/:campaignId/leads/generate-briefs", mutationLimiter, leadController.generateAiBriefs);
   router.get("/:campaignId/audit-batches", leadController.listAuditBatches);
   router.get("/:campaignId/export", leadController.exportCsv);
   router.get("/:campaignId/leads/export.csv", leadController.exportCsv);

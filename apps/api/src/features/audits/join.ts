@@ -21,13 +21,22 @@ export interface ModuleSnapshot {
   status: AuditStatus;
 }
 
-export function leadAuditStatus(modules: ModuleSnapshot[]): AuditStatus | null {
+export function leadAuditStatus(
+  modules: ModuleSnapshot[],
+  requiredModules: AuditModule[] = REQUIRED_MODULES
+): AuditStatus | null {
   const byModule = new Map(modules.map((module) => [module.module, module.status]));
   const statuses: AuditStatus[] = [];
-  for (const required of REQUIRED_MODULES) {
+  for (const required of requiredModules) {
     const status = byModule.get(required);
     if (!status || !TERMINAL.has(status)) return null;
     statuses.push(status);
+  }
+  if (REQUIRED_MODULES.every((m) => byModule.get(m) === "COMPLETED")) {
+    return "COMPLETED";
+  }
+  if (modules.some((m) => m.status === "COMPLETED")) {
+    return "PARTIALLY_COMPLETED";
   }
   if (statuses.some((status) => status === "BLOCKED")) return "BLOCKED";
   if (statuses.some((status) => status === "UNREACHABLE")) return "UNREACHABLE";

@@ -22,4 +22,24 @@ describe("audit join", () => {
     expect(campaignOutcome(["COMPLETED", "SKIPPED_BUDGET"])).toBe("COMPLETED");
     expect(campaignOutcome(["COMPLETED", "PENDING"])).toBeNull();
   });
+
+  it("marks lead PARTIALLY_COMPLETED when one tool passes and the other fails or was not requested", () => {
+    expect(
+      leadAuditStatus([
+        { module: "TECHNICAL_SEO", status: "COMPLETED" },
+        { module: "WEBSITE_EXPERIENCE", status: "COMPLETED" },
+        { module: "PERFORMANCE", status: "FAILED" },
+      ])
+    ).toBe("PARTIALLY_COMPLETED");
+
+    expect(
+      leadAuditStatus(
+        [
+          { module: "TECHNICAL_SEO", status: "COMPLETED" },
+          { module: "WEBSITE_EXPERIENCE", status: "COMPLETED" },
+        ],
+        ["TECHNICAL_SEO", "WEBSITE_EXPERIENCE"]
+      )
+    ).toBe("PARTIALLY_COMPLETED");
+  });
 });

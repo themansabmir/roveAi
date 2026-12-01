@@ -1,9 +1,13 @@
-import { ForbiddenError, NotFoundError, ConflictError, BadRequestError } from "@core/errors";
+import { randomBytes } from "crypto";
+import { ForbiddenError, InternalServerError, NotFoundError, ConflictError, BadRequestError } from "@core/errors";
 import { AuditModule, Prisma, ProspectStatus } from "@prisma/client";
 import { CampaignRepository, LeadSummaryRow, LeadView, LeadsSummaryResult, TagView } from "./campaign.repository";
 import { BulkLeadsInput, LeadsQuery, UpdateLeadInput, SelectiveAuditInput } from "./lead.schemas";
 import { AuditScheduler } from "@features/audits/audit-scheduler";
-import { CreditService } from "../credits/credit.service";
+import { JobDispatcher } from "@features/jobs/job-dispatcher";
+import { CreditRepository as BillingCreditRepository } from "@features/billing/credit.repository";
+import { CreditService as BillingCreditService } from "@features/billing/credit.service";
+import { CREDIT_RATES, CreateReservationItemInput, estimateAuditCost, estimateStage2Cost } from "@features/billing/credit.types";
 // ---------------------------------------------------------------------------
 // CSV injection sanitization: prefix dangerous chars with a tab
 // ---------------------------------------------------------------------------
@@ -101,14 +105,23 @@ export function computeNextAction(lead: {
 // LeadService
 // ---------------------------------------------------------------------------
 export class LeadService {
-  private readonly creditService: CreditService;
+  private readonly auditScheduler?: AuditScheduler;
+  private readonly billingCreditRepo: BillingCreditRepository;
+  private readonly billingCreditService: BillingCreditService;
 
   constructor(
     private readonly repository: CampaignRepository,
-    private readonly auditScheduler?: AuditScheduler,
-    creditService?: CreditService
+    auditSchedulerOrBillingService?: AuditScheduler | BillingCreditService,
+    billingCreditServiceOverride?: BillingCreditService
   ) {
-    this.creditService = creditService ?? new CreditService(repository.prisma);
+    this.billingCreditRepo = new BillingCreditRepository(repository.prisma);
+    if (auditSchedulerOrBillingService instanceof BillingCreditService) {
+      this.billingCreditService = auditSchedulerOrBillingService;
+    } else {
+      this.auditScheduler = auditSchedulerOrBillingService;
+      this.billingCreditService =
+        billingCreditServiceOverride ?? new BillingCreditService(this.billingCreditRepo);
+    }
   }
 
   async list(
@@ -268,13 +281,68 @@ export class LeadService {
     dispatcher: JobDispatcher,
     clientBatchId?: string,
     force?: boolean
+  ): Promise<{ dispatched: number; skipped: number; batchId: string }>;
+  async generateBriefs(
+    organizationId: string,
+    campaignId: string,
+    leadIds: string[],
+    userId?: string
+  ): Promise<{
+    queuedCount: number;
+    reservationId?: string;
+    unitsEstimated?: number;
+    message: string;
+    skipped?: Array<{ leadId: string; reason: string }>;
+  }>;
+  async generateBriefs(
+    organizationId: string,
+    campaignId: string,
+    leadIds: string[],
+    dispatcherOrUserId?: JobDispatcher | string,
+    clientBatchId?: string,
+    force?: boolean
+  ): Promise<
+    | { dispatched: number; skipped: number; batchId: string }
+    | {
+      queuedCount: number;
+      reservationId?: string;
+      unitsEstimated?: number;
+      message: string;
+      skipped?: Array<{ leadId: string; reason: string }>;
+    }
+  > {
+    if (dispatcherOrUserId && typeof dispatcherOrUserId !== "string") {
+      return this.generateBriefsWithDispatcher(
+        organizationId,
+        campaignId,
+        leadIds,
+        dispatcherOrUserId,
+        clientBatchId,
+        force
+      );
+    }
+    return this.generateBriefsWithScheduler(
+      organizationId,
+      campaignId,
+      leadIds,
+      dispatcherOrUserId
+    );
+  }
+
+  private async generateBriefsWithDispatcher(
+    organizationId: string,
+    campaignId: string,
+    leadIds: string[],
+    dispatcher: JobDispatcher,
+    clientBatchId?: string,
+    force?: boolean
   ): Promise<{ dispatched: number; skipped: number; batchId: string }> {
     const prisma = this.repository.prisma;
 
     const { dispatched, skipped, batchId, jobsToDispatch } = await prisma.$transaction(
       async (tx) => {
         // 1. Wallet-first locking order — serializes concurrent brief-generation requests for this org
-        const account = await this.creditRepo.getAccountForUpdate(tx, organizationId);
+        const account = await this.billingCreditRepo.getAccountForUpdate(tx, organizationId);
         if (!account) {
           throw new InternalServerError(
             `Credit account not found for organization ${organizationId}. This indicates a workspace initialization error.`
@@ -327,7 +395,7 @@ export class LeadService {
           eligibleLeadCount: eligible.length,
         });
 
-        const reservation = await this.creditService.reserveInTx(tx, account, {
+        const reservation = await this.billingCreditService.reserveInTx(tx, account, {
           organizationId,
           campaignId,
           batchId: resolvedBatchId,
@@ -369,7 +437,7 @@ export class LeadService {
           dispatchedCount++;
         }
 
-        await this.creditRepo.createReservationItems(tx, reservationItems);
+        await this.billingCreditRepo.createReservationItems(tx, reservationItems);
 
         await tx.campaignLead.updateMany({
           where: { id: { in: eligible.map((l) => l.id) } },
@@ -556,7 +624,7 @@ export class LeadService {
   async runAudit(
     organizationId: string,
     campaignId: string,
-    input: SelectiveAuditInput,
+    input: Omit<SelectiveAuditInput, "retryFailedOnly"> & { retryFailedOnly?: boolean },
     userId?: string,
     idempotencyKey?: string,
   ): Promise<{ batchId: string; scheduledLeads: number; queuedJobs: number; duplicate?: boolean }> {
@@ -595,49 +663,142 @@ export class LeadService {
       );
     }
 
-    // Deterministic row locking in strictly ascending ID order to prevent deadlocks
-    await this.repository.prisma.$transaction(async (tx) => {
-      await tx.$queryRaw(
-        Prisma.sql`SELECT id FROM "campaign_lead" WHERE id IN (${Prisma.join(dedupedIds)}) ORDER BY id ASC FOR UPDATE`
+    // Check for any in-flight CRAWL / AUDIT jobs for these leads (prevents duplicate runs)
+    const activeAuditJobs = this.repository.prisma.job?.findMany
+      ? await this.repository.prisma.job.findMany({
+          where: {
+            campaignId,
+            leadId: { in: dedupedIds },
+            kind: { in: ["CRAWL", "AUDIT"] },
+            status: { in: ["PENDING", "PROCESSING"] },
+          },
+          select: { leadId: true, kind: true },
+        })
+      : [];
+    if (activeAuditJobs.length > 0) {
+      const busyIds = [...new Set(activeAuditJobs.map((j) => j.leadId).filter(Boolean))];
+      throw new ConflictError(
+        `Cannot start audit: active audit job(s) already running for lead(s) (${busyIds.join(", ")}).`
       );
-    });
-
-    const estimatedUnits = dedupedIds.length;
-
-    // --- Fix 1 step (a): Reserve credits atomically (already its own tx) ---
-    const reservation = await this.creditService.reserveCredits(organizationId, dedupedIds, {
-      campaignId,
-      reason: `Reserved ${estimatedUnits} RU for selective prospect audit (${dedupedIds.length} leads)`,
-      ...(idempotencyKey ? { idempotencyKey } : {}),
-    });
-
-    const toolsRequested = (input.tools ?? ["CRAWL", "PERFORMANCE"]).map((t) =>
-      t === "CRAWL" ? AuditModule.TECHNOLOGY : AuditModule.PERFORMANCE
-    );
+    }
 
     if (!this.auditScheduler) {
       throw new Error("AuditScheduler not configured");
     }
 
-    // Fetch lead+business data needed for job creation (outside tx to avoid unnecessary lock duration)
+    // Fetch lead+business+audits data needed for tool resolution & job creation
     const leads = await this.repository.prisma.campaignLead.findMany({
       where: { id: { in: dedupedIds } },
-      include: { business: { select: { websiteUrl: true } } },
+      include: {
+        business: { select: { websiteUrl: true } },
+        audits: {
+          orderBy: { createdAt: "desc" },
+          select: { module: true, status: true },
+        },
+      },
       orderBy: { id: "asc" },
     });
 
-    // --- Fix 1 step (b): Atomically create AuditBatch + Job rows + update CampaignLead.auditStatus ---
-    // This is the outbox pattern: AuditBatch and Job rows commit atomically.
-    // If the server crashes after this tx commits but before dispatch, the
-    // JobDispatcher polling sweep will re-dispatch any PENDING jobs on restart.
+    const requestedTools = input.tools ?? ["CRAWL", "PERFORMANCE"];
+    const perLeadTools = new Map<string, ("CRAWL" | "PERFORMANCE")[]>();
+    const eligibleLeads: typeof leads = [];
+    let crawlCount = 0;
+    let psiCount = 0;
+
+    for (const lead of leads) {
+      if (!lead.business?.websiteUrl) continue;
+
+      // Always skip tools that have already COMPLETED for this lead to prevent duplicate runs/charges
+      const audits = (lead as { audits?: Array<{ module: string; status: string }> }).audits ?? [];
+      const latestByModule = new Map<string, string>();
+      for (const a of audits) {
+        if (!latestByModule.has(a.module)) latestByModule.set(a.module, a.status);
+      }
+      const leadTools = requestedTools.filter((tool) => {
+        if (tool === "CRAWL") {
+          return (
+            latestByModule.get("TECHNICAL_SEO") !== "COMPLETED" ||
+            latestByModule.get("WEBSITE_EXPERIENCE") !== "COMPLETED"
+          );
+        }
+        return latestByModule.get("PERFORMANCE") !== "COMPLETED";
+      });
+
+      if (leadTools.length === 0) continue;
+
+      perLeadTools.set(lead.id, leadTools);
+      eligibleLeads.push(lead);
+      if (leadTools.includes("CRAWL")) crawlCount += 1;
+      if (leadTools.includes("PERFORMANCE")) psiCount += 1;
+    }
+
+    if (eligibleLeads.length === 0) {
+      return { batchId: "", scheduledLeads: 0, queuedJobs: 0 };
+    }
+
+    const eligibleLeadIds = eligibleLeads.map((l) => l.id);
+    const shouldQueueBriefPerLead =
+      Boolean(input.generateAiBrief) && input.topNBriefsCount === undefined;
+    const aiBriefLeadSet = new Set(
+      shouldQueueBriefPerLead
+        ? input.aiBriefLeadIds && input.aiBriefLeadIds.length > 0
+          ? input.aiBriefLeadIds.filter((id) => eligibleLeadIds.includes(id))
+          : eligibleLeadIds
+        : []
+    );
+
+    const { totalCredits: estimatedUnits } = estimateAuditCost({
+      leadCount: eligibleLeads.length,
+      tools: requestedTools,
+      crawlCount,
+      psiCount,
+      aiBriefCount: aiBriefLeadSet.size,
+    });
+
+    const batchIdKey = `batch_${randomBytes(8).toString("hex")}`;
+    const auditExpiresAt = new Date(Date.now() + 2 * 60 * 60 * 1000); // 2h TTL
+
+    // --- Fix 1 step (a): Reserve credits atomically via unified billing service ---
+    const auditResKey =
+      idempotencyKey ?? `res:audit:${organizationId}:${campaignId}:${batchIdKey}`;
+    const reservation = await this.billingCreditService.reserve({
+      organizationId,
+      campaignId,
+      batchId: batchIdKey,
+      idempotencyKey: auditResKey,
+      estimatedCredits: estimatedUnits,
+      expiresAt: auditExpiresAt,
+    });
+
+    const toolsRequested = requestedTools.map((t) =>
+      t === "CRAWL" ? AuditModule.TECHNOLOGY : AuditModule.PERFORMANCE
+    );
+
+    // --- Fix 1 step (b): Atomically lock leads, verify not in-flight, create AuditBatch + Job rows + CreditReservationItem ---
     const { batchId, jobIds, scheduledLeads } = await this.repository.prisma.$transaction(async (tx) => {
-      // Create AuditBatch (Fix 3: store idempotencyKey; store topNBriefsCount)
+      await tx.$queryRaw(
+        Prisma.sql`SELECT id FROM "campaign_lead" WHERE id IN (${Prisma.join(eligibleLeadIds)}) ORDER BY id ASC FOR UPDATE`
+      );
+      const lockedLeads = await tx.campaignLead.findMany({
+        where: { id: { in: eligibleLeadIds } },
+        select: { id: true, auditStatus: true },
+      });
+      const busyLocked = (lockedLeads ?? []).filter(
+        (l) => l.auditStatus === "QUEUED" || l.auditStatus === "RUNNING" || l.auditStatus === "PENDING"
+      );
+      if (busyLocked.length > 0) {
+        throw new ConflictError(
+          `Cannot start audit for leads currently in progress (${busyLocked.map((l) => l.id).join(", ")}).`
+        );
+      }
+
       const batch = await tx.auditBatch.create({
         data: {
+          id: batchIdKey,
           organizationId,
           campaignId,
           requestedByUserId: userId || null,
-          leadCount: dedupedIds.length,
+          leadCount: eligibleLeads.length,
           toolsRequested,
           generateAiBrief: input.generateAiBrief ?? false,
           unitsEstimated: new Prisma.Decimal(estimatedUnits),
@@ -648,36 +809,75 @@ export class LeadService {
         },
       });
 
-      // Link leads specifically to this batch for strict batch scoping
+      // Link eligible leads specifically to this batch for strict batch scoping
       await tx.campaignLead.updateMany({
-        where: { id: { in: dedupedIds } },
+        where: { id: { in: eligibleLeadIds } },
         data: { auditBatchId: batch.id },
       });
 
       // Create Job rows atomically inside the same tx (outbox pattern — no dispatch here)
-      // When topNBriefsCount is set, don't mark any leads as AI-queued upfront;
-      // the join-barrier finalizer selects top-N after all leads complete.
-      const { jobIds, scheduledLeads } = await this.auditScheduler!.createJobRows(
+      const { jobIds, scheduledLeads, createdJobs } = await this.auditScheduler!.createJobRows(
         tx,
         campaignId,
         organizationId,
-        leads,
+        eligibleLeads,
         {
-          tools: input.tools ?? ["CRAWL", "PERFORMANCE"],
+          tools: requestedTools,
+          perLeadTools,
+          batchId: batch.id,
           generateAiBrief: input.topNBriefsCount !== undefined ? false : (input.generateAiBrief ?? false),
           aiBriefLeadIds: input.topNBriefsCount !== undefined ? [] : input.aiBriefLeadIds,
         }
       );
 
+      // Create per-tool / per-lead CreditReservationItem rows for immediate settlement/release
+      const reservationItems: CreateReservationItemInput[] = [];
+      for (const lead of eligibleLeads) {
+        const toolsForLead = perLeadTools.get(lead.id) ?? [];
+        const crawlJob = createdJobs?.find((j) => j.leadId === lead.id && j.kind === "CRAWL");
+        const psiJob = createdJobs?.find((j) => j.leadId === lead.id && j.kind === "AUDIT");
+
+        if (toolsForLead.includes("CRAWL")) {
+          reservationItems.push({
+            reservationId: reservation.id,
+            leadId: lead.id,
+            jobId: crawlJob?.id,
+            kind: "CRAWL",
+            credits: CREDIT_RATES.CRAWL,
+          });
+        }
+        if (toolsForLead.includes("PERFORMANCE")) {
+          reservationItems.push({
+            reservationId: reservation.id,
+            leadId: lead.id,
+            jobId: psiJob?.id,
+            kind: "AUDIT",
+            credits: CREDIT_RATES.LIGHTHOUSE_RUN,
+          });
+        }
+        if (aiBriefLeadSet.has(lead.id)) {
+          reservationItems.push({
+            reservationId: reservation.id,
+            leadId: lead.id,
+            kind: "INTERPRET",
+            credits: CREDIT_RATES.BRIEF,
+          });
+        }
+      }
+      if (reservationItems.length > 0) {
+        await this.billingCreditRepo.createReservationItems(tx, reservationItems);
+      }
+
       // Record activity logs atomically in the same tx
       await tx.leadActivityLog.createMany({
-        data: dedupedIds.map((leadId) => ({
+        data: eligibleLeadIds.map((leadId) => ({
           organizationId,
           leadId,
           userId: userId || null,
           action: "AUDIT_REQUESTED",
           newState: {
-            tools: input.tools ?? ["CRAWL", "PERFORMANCE"],
+            tools: perLeadTools.get(leadId) ?? requestedTools,
+            retryFailedOnly: input.retryFailedOnly ?? false,
             generateAiBrief: input.generateAiBrief ?? false,
             batchId: batch.id,
           },
@@ -688,7 +888,6 @@ export class LeadService {
     });
 
     // --- Fix 1 step (c): Dispatch jobs AFTER the transaction commits ---
-    // If this crashes, the outbox sweep (JobDispatcher.sweep) will re-dispatch PENDING jobs.
     await this.auditScheduler.dispatchJobs(jobIds);
 
     return { batchId, scheduledLeads, queuedJobs: jobIds.length };
@@ -710,7 +909,7 @@ export class LeadService {
     });
   }
 
-  async generateBriefs(
+  private async generateBriefsWithScheduler(
     organizationId: string,
     campaignId: string,
     leadIds: string[],
@@ -747,6 +946,19 @@ export class LeadService {
       throw new ForbiddenError("One or more lead IDs do not belong to this campaign");
     }
 
+    const activeBriefJobs = this.repository.prisma.job?.findMany
+      ? await this.repository.prisma.job.findMany({
+          where: {
+            campaignId,
+            leadId: { in: dedupedIds },
+            kind: "INTERPRET",
+            status: { in: ["PENDING", "PROCESSING"] },
+          },
+          select: { leadId: true },
+        })
+      : [];
+    const activeBriefLeadSet = new Set(activeBriefJobs.map((j) => j.leadId).filter(Boolean) as string[]);
+
     // Classify eligibility with clear reasons
     const skipped: Array<{ leadId: string; reason: string }> = [];
 
@@ -756,7 +968,13 @@ export class LeadService {
           leadId: lead.id,
           reason: "Lead has no website (sales brief requires an active website to analyze)",
         });
+      } else if (lead.aiStatus === "COMPLETED") {
+        skipped.push({
+          leadId: lead.id,
+          reason: "AI brief has already been generated for this lead",
+        });
       } else if (
+        activeBriefLeadSet.has(lead.id) ||
         lead.auditStatus === "QUEUED" ||
         lead.auditStatus === "RUNNING" ||
         lead.auditStatus === "PENDING" ||
@@ -851,34 +1069,37 @@ export class LeadService {
     // 2. If any leads are already audited (COMPLETED, PARTIALLY_COMPLETED, FAILED), schedule AI brief directly
     if (readyForBrief.length > 0) {
       const readyIds = readyForBrief.map((l) => l.id);
-      const existingItems = await this.repository.prisma.reservationItem.findMany({
-        where: {
-          leadId: { in: readyIds },
-          status: { in: ["RESERVED", "COMMITTED"] },
-        },
-        select: { leadId: true },
+      const batchId = randomBytes(8).toString("hex");
+      const { totalCredits: estimatedBriefCredits } = estimateStage2Cost({
+        eligibleLeadCount: readyIds.length,
       });
-      const coveredLeadIds = new Set(existingItems.map((i) => i.leadId));
-      const leadsNeedingReservation = readyIds.filter((id) => !coveredLeadIds.has(id));
-
-      if (leadsNeedingReservation.length > 0) {
-        const reservation = await this.creditService.reserveCredits(
-          organizationId,
-          leadsNeedingReservation,
-          {
-            campaignId,
-            reason: `Reserved ${leadsNeedingReservation.length} RU for AI sales brief synthesis`,
-          }
+      const reservation = await this.billingCreditService.reserve({
+        organizationId,
+        campaignId,
+        batchId,
+        idempotencyKey: `res:s2:${organizationId}:${campaignId}:batch:${batchId}`,
+        estimatedCredits: estimatedBriefCredits,
+        expiresAt: new Date(Date.now() + 60 * 60 * 1000),
+      });
+      await this.repository.prisma.$transaction(async (tx) => {
+        await this.billingCreditRepo.createReservationItems(
+          tx,
+          readyIds.map((leadId) => ({
+            reservationId: reservation.id,
+            leadId,
+            kind: "INTERPRET" as const,
+            credits: CREDIT_RATES.BRIEF,
+          }))
         );
-        reservationId = reservation.id;
-        unitsEstimated += leadsNeedingReservation.length;
-      }
+      });
+      reservationId = reservation.id;
+      unitsEstimated += estimatedBriefCredits;
 
       if (!this.auditScheduler) {
         throw new Error("AuditScheduler not configured");
       }
 
-      const result = await this.auditScheduler.scheduleAiBriefs(campaignId, readyIds);
+      const result = await this.auditScheduler.scheduleAiBriefs(campaignId, readyIds, batchId);
       queuedCount += result.queuedCount;
     }
 

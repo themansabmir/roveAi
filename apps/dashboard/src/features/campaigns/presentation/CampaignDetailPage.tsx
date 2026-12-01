@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react"
 import { Link, useParams } from "react-router-dom"
-import { ArrowLeft, Download } from "lucide-react"
+import { ArrowLeft, ChevronDown, Download } from "lucide-react"
 import { toast } from "sonner"
 import { getErrorMessage } from "@/features/auth/domain/auth-error"
 import { useAuth } from "@/features/auth/application/useAuth"
@@ -11,6 +11,7 @@ import {
   useCancelCampaign,
   useDownloadCsv,
   useGenerateBriefs,
+  useGenerateBulkBriefs,
   useRunCampaign,
   useSelectiveAudit,
   useTags,
@@ -42,6 +43,10 @@ import {
 import { ProspectTable } from "@/features/campaigns/presentation/ProspectTable"
 import { BulkActionBar } from "@/features/campaigns/presentation/BulkActionBar"
 import { AuditConfigModal } from "@/features/campaigns/presentation/AuditConfigModal"
+import {
+  PreflightConfirmModal,
+  type PreflightModalTarget,
+} from "@/features/billing/presentation/PreflightConfirmModal"
 
 export function CampaignDetailPage() {
   const { campaignId } = useParams()
@@ -73,6 +78,7 @@ export function CampaignDetailPage() {
   // Selection state for bulk operations
   const [selectedLeadIds, setSelectedLeadIds] = useState<Set<string>>(new Set())
   const [auditModalOpen, setAuditModalOpen] = useState(false)
+  const [preflightTarget, setPreflightTarget] = useState<PreflightModalTarget | null>(null)
 
   if (isLoading) {
     return <Skeleton className="h-48 w-full" />
@@ -279,29 +285,6 @@ export function CampaignDetailPage() {
     )
   }
 
-  const handleBulkGenerateBriefs = () => {
-    generateBriefsMutation.mutate(
-      {
-        leadIds: Array.from(selectedLeadIds),
-      },
-      {
-        onSuccess: (result) => {
-          setSelectedLeadIds(new Set())
-          if (result.queuedCount === 0) {
-            toast.warning(result.message || "0 briefs queued: Selected prospects are not eligible.")
-          } else if (result.skipped && result.skipped.length > 0) {
-            toast.info(result.message || `Queued ${result.queuedCount} brief(s).`)
-          } else {
-            toast.success(result.message || `Queued AI sales brief synthesis for ${result.queuedCount} prospect(s).`)
-          }
-        },
-        onError: (err) => {
-          toast.error(err instanceof Error ? err.message : "Failed to generate AI briefs")
-        },
-      }
-    )
-  }
-
   // Single lead actions
   const handleSingleStatus = (leadId: string, newStatus: ProspectStatus) => {
     updateLeadMutation.mutate({
@@ -334,6 +317,29 @@ export function CampaignDetailPage() {
         },
         onError: (err) => {
           toast.error(err instanceof Error ? err.message : "Failed to start audit")
+        },
+      }
+    )
+  }
+
+  const handleRetryLeadAudit = (leadId: string) => {
+    selectiveAuditMutation.mutate(
+      {
+        leadIds: [leadId],
+        tools: ["CRAWL", "PERFORMANCE"],
+        retryFailedOnly: true,
+        generateAiBrief: false,
+      },
+      {
+        onSuccess: (result) => {
+          if (result.scheduledLeads === 0) {
+            toast.info("All requested audit tools have already completed for this prospect.")
+          } else {
+            toast.success("Retrying failed technical audit tool(s).")
+          }
+        },
+        onError: (err) => {
+          toast.error(err instanceof Error ? err.message : "Failed to retry audit")
         },
       }
     )
@@ -547,6 +553,7 @@ export function CampaignDetailPage() {
                 availableTags={availableTags}
                 onAddTagToLead={handleSingleAddTag}
                 onSingleAudit={handleSingleAudit}
+                onRetryAudit={handleRetryLeadAudit}
                 onSingleBrief={handleSingleBrief}
                 isPending={updateLeadMutation.isPending || selectiveAuditMutation.isPending}
               />
@@ -599,7 +606,7 @@ export function CampaignDetailPage() {
             organizationId={organizationId}
             target={preflightTarget}
             open={preflightTarget !== null}
-            onOpenChange={(open) => {
+            onOpenChange={(open: boolean) => {
               if (!open) setPreflightTarget(null)
             }}
             onConfirm={handleConfirmPreflight}

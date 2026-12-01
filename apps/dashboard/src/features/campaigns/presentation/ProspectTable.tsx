@@ -8,6 +8,8 @@ import {
   ChevronRight,
   Plus,
   Play,
+  RotateCcw,
+  Loader2,
 } from "lucide-react"
 import {
   Table,
@@ -42,6 +44,7 @@ export function ProspectTable({
   availableTags,
   onAddTagToLead,
   onSingleAudit,
+  onRetryAudit,
   onSingleBrief,
   isPending,
 }: {
@@ -55,19 +58,21 @@ export function ProspectTable({
   availableTags: TagItem[]
   onAddTagToLead: (leadId: string, tagId: string) => void
   onSingleAudit?: (leadId: string) => void
+  onRetryAudit?: (leadId: string) => void
   onSingleBrief?: (leadId: string) => void
   isPending: boolean
 }) {
-  const [activeLead, setActiveLead] = useState<CampaignLead | null>(null)
+  const [activeLeadId, setActiveLeadId] = useState<string | null>(null)
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [tagPickerLeadId, setTagPickerLeadId] = useState<string | null>(null)
 
+  const activeLead = activeLeadId ? (leads.find((l) => l.id === activeLeadId) ?? null) : null
   const allSelected = leads.length > 0 && selectedLeadIds.size === leads.length
   const isIndeterminate =
     selectedLeadIds.size > 0 && selectedLeadIds.size < leads.length
 
   const openDrawer = (lead: CampaignLead) => {
-    setActiveLead(lead)
+    setActiveLeadId(lead.id)
     setDrawerOpen(true)
   }
 
@@ -324,17 +329,53 @@ export function ProspectTable({
                     {/* Actions: Quick Audit/Brief, Archive / Unarchive & View Brief */}
                     <TableCell className="text-right px-3" onClick={(e) => e.stopPropagation()}>
                       <div className="flex items-center justify-end gap-1">
+                        {(lead.auditStatus === "PENDING" ||
+                          lead.auditStatus === "QUEUED" ||
+                          lead.auditStatus === "RUNNING" ||
+                          lead.aiStatus === "PENDING" ||
+                          lead.aiStatus === "QUEUED") && (
+                          <span
+                            title={
+                              lead.aiStatus === "PENDING" || lead.aiStatus === "QUEUED"
+                                ? "AI brief generating..."
+                                : "Technical audit in progress..."
+                            }
+                            className="p-1 text-primary"
+                          >
+                            <Loader2 className="size-3.5 animate-spin" />
+                          </span>
+                        )}
+
                         {lead.auditStatus === "NOT_AUDITED" && onSingleAudit && (
                           <button
                             type="button"
+                            disabled={isPending}
                             aria-label="Run technical audit"
                             title="Run technical audit (Crawl + PSI)"
                             onClick={() => onSingleAudit(lead.id)}
-                            className="p-1 text-muted-foreground hover:text-primary transition-colors"
+                            className="p-1 text-muted-foreground hover:text-primary disabled:opacity-40 disabled:pointer-events-none transition-colors"
                           >
                             <Play className="size-3.5 fill-current" />
                           </button>
                         )}
+
+                        {(lead.auditStatus === "FAILED" ||
+                          lead.auditStatus === "PARTIALLY_COMPLETED" ||
+                          lead.auditStatus === "UNREACHABLE" ||
+                          lead.auditStatus === "BLOCKED") &&
+                          lead.business.websiteUrl &&
+                          onRetryAudit && (
+                            <button
+                              type="button"
+                              disabled={isPending}
+                              aria-label="Retry failed audit"
+                              title="Retry failed technical audit (Crawl / PSI)"
+                              onClick={() => onRetryAudit(lead.id)}
+                              className="p-1 text-amber-600 hover:text-primary disabled:opacity-40 disabled:pointer-events-none transition-colors"
+                            >
+                              <RotateCcw className="size-3.5" />
+                            </button>
+                          )}
 
                         {(lead.auditStatus === "COMPLETED" ||
                           lead.auditStatus === "PARTIALLY_COMPLETED" ||
@@ -342,13 +383,15 @@ export function ProspectTable({
                           !lead.brief &&
                           lead.aiStatus !== "QUEUED" &&
                           lead.aiStatus !== "PENDING" &&
+                          lead.aiStatus !== "COMPLETED" &&
                           onSingleBrief && (
                             <button
                               type="button"
+                              disabled={isPending}
                               aria-label="Generate AI brief"
                               title="Generate AI sales brief"
                               onClick={() => onSingleBrief(lead.id)}
-                              className="p-1 text-muted-foreground hover:text-primary transition-colors"
+                              className="p-1 text-muted-foreground hover:text-primary disabled:opacity-40 disabled:pointer-events-none transition-colors"
                             >
                               <Sparkles className="size-3.5" />
                             </button>
